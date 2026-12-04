@@ -6,7 +6,7 @@
 
 #include <netinet/in.h>
 
-int listen_port(int port, int epfd, uint64_t event_u64);
+int listen_port(uint16_t port, int epfd, uint64_t event_u64);
 int accept2(int sockfd, struct in6_addr *peer);
 
 #endif

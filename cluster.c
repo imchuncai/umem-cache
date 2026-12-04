@@ -12,10 +12,10 @@ static uint32_t majority(uint32_t n)
 	return n / 2 + 1;
 }
 
-struct cluster *cluster_malloc(struct log *log, uint32_t leader)
+struct cluster *cluster_malloc(struct log *log, uint64_t leader)
 {
-	bool leader_in_old = log_machines_find_old(log, leader);
-	bool leader_in_new = log_machines_find_new(log, leader);
+	bool leader_in_old = log_machines_search_old(log, leader);
+	bool leader_in_new = log_machines_search_new(log, leader);
 	uint32_t n = log->distinct_machines_n;
 	if (leader_in_old || leader_in_new)
 		n--;
@@ -67,8 +67,7 @@ static struct member *cluster_search(struct cluster *cl, const struct machine *m
 	return members_search_id(cl->members, cl->members_n, machine_id(m));
 }
 
-struct log *log_malloc_change_available(
-		struct cluster *cl, const struct log *old, uint64_t term)
+struct log *log_malloc_change_available(struct cluster *cl, const struct log *old)
 {
 	uint32_t n = old->old_n;
 	struct log *log = log_malloc_unstable(n, n);
@@ -84,7 +83,7 @@ struct log *log_malloc_change_available(
 				machine_set_stability(m, true);
 		}
 
-		log_complete_change_available(log, old, term);
+		log_complete_change_available(log, old);
 	}
 	return log;
 }

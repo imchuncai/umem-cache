@@ -155,8 +155,22 @@ CONNECT
 	[command] [reserved] [thread-id] [error]
 	[   1   ] [   3    ] [    4    ] [  1  ]
 
-	NOTE: [command] must set to 0
+	NOTE: [command] is 0
 	NOTE: [error] is always 0
+
+CONFIG
+------
+::
+
+	[  OUT  ] [                     IN                      ]
+	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
+
+	[                        IN                         ]
+	[max_conn] [raft] [joined_cluster] [admin] [reserved]
+	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
+
+	NOTE: [command] is 1
 
 Client Protocol (Build With Raft)
 =================================
@@ -164,7 +178,7 @@ Client Protocol (Build With Raft)
 - Unless otherwise specified, this protocol is little-endian
 - Client should connect to the server using tcp over ipv6
 - Client should use admin port(running_port + 1), if the proto is tagged (ADMIN)
-- Check `raft_proto.h <https://github.com/imchuncai/umem-cache/tree/master/raft_proto.h>`_ for command code
+- Check `service_proto.h <https://github.com/imchuncai/umem-cache/tree/master/service_proto.h>`_ for command code
 - Check `consistency.rst <https://github.com/imchuncai/umem-cache/tree/master/Documentation/consistency.rst>`_ for cache workflow
 
 CONNECT
@@ -177,12 +191,24 @@ CONNECT
 
 	NOTE: [error] is always 0
 
+CONFIG
+------
+::
+
+	[  OUT  ] [                     IN                      ]
+	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
+
+	[                        IN                         ]
+	[max_conn] [raft] [joined_cluster] [admin] [reserved]
+	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
+
 =MACHINE=
 ---------
 ::
 
-	[sin6-address] [sin6-port] [reserved] [id] [stability] [version]
-	[     16     ] [    2    ] [   2    ] [4 ] [    8    ] [   8   ]
+	[sin6-address] [sin6-port] [reserved] [order] [id] [stability] [version]
+	[     16     ] [    2    ] [   2    ] [  4  ] [8 ] [    8    ] [   8   ]
 
 	WARN: sin6-port uses network byte order which is big-endian
 	NOTE: machine with lower [stability] is more stable
@@ -194,7 +220,7 @@ REQUEST-VOTE (INTERNAL)
 
 	[                                   OUT                                    ]
 	[command] [pre-vote] [reserved] [candidate-id] [term] [log-index] [log-term]
-	[   1   ] [   1    ] [   2    ] [     4      ] [ 8  ] [    8    ] [   8    ]
+	[   1   ] [   1    ] [   6    ] [     8      ] [ 8  ] [    8    ] [   8    ]
 
 	[                 IN                 ]
 	[term] [granted] [pre-vote] [reserved]
@@ -206,15 +232,15 @@ APPEND-LOG (INTERNAL)
 
 	[                                   OUT                                    ]
 	[command] [type] [reserved] [machines-size] [term] [leader-id] [follower-id]
-	[   1   ] [ 1  ] [   6    ] [      8      ] [ 8  ] [    4    ] [     4     ]
+	[   1   ] [ 1  ] [   6    ] [      8      ] [ 8  ] [    8    ] [     8     ]
 
 	[                                  OUT                                  ]
 	[log-index] [log-term] [version] [next-machine-version] [next-machine-id]
-	[    8    ] [   8    ] [   8   ] [         8          ] [       4       ]
+	[    8    ] [   8    ] [   8   ] [         8          ] [       8       ]
 
 	[                        OUT                         ] [           IN            ]
 	[new-machine-nr] [distinct_machines_n] [   machines  ] [term] [applied] [reserved]
-	[      4       ] [         8         ] [=MACHINE= * n] [ 8  ] [   1   ] [   7    ]
+	[      4       ] [         4         ] [=MACHINE= * n] [ 8  ] [   1   ] [   7    ]
 
 HEARTBEAT / LOG-APPLIED-CHECK (INTERNAL)
 ----------------------------------------
@@ -232,6 +258,11 @@ INIT-CLUSTER / CHANGE-CLUSTER (ADMIN)
 	[command] [reserved] [machines-size] [   machines  ] [error]
 	[   1   ] [   7    ] [      8      ] [=MACHINE= * n] [  1  ]
 
+	WARN: for init, make sure the request is sent to the first machine
+	WARN: for machines that are newly added, it is recommended to verify
+	      that they have not yet learned information about the leader first
+	WARN: for machines that are not newly added, their data must remain
+	      consistent with the data in the CLUSTER response
 	NOTE: [error] is always 0, client should check whether the cluster is really changed
 	NOTE: n should be a power of 2 and at least 4
 	NOTE: use duplicate machines is not allowed
@@ -316,29 +347,20 @@ CMD-STATS
 ---------
 ::
 
-	        [          IN           ]
-	[=CMD=] [stats_size] [  stats   ]
-	        [    4     ] [stats_size]
+	        [                            IN                             ]
+	[=CMD=] [nanoseconds] [connects] [disconnects] [hits] [misses] [dels]
+	        [     8     ] [   8    ] [     8     ] [ 8  ] [  8   ] [ 8  ]
 
-	Note: [stats_size] may change but is guarantee to increase
-	Note: [stats_size] history: [76]
-
-==================  ======  ================================
-Name                Type    Meaning
-==================  ======  ================================
-config_thread_nr    uint32
-config_tcp_timeout  uint32  in milliseconds
-config_max_conn     uint32
-config_mem_limit    uint64  in bytes
-version             uint64
-
-nanoseconds         uint64  nanoseconds since server startup
-connects            uint64  number of accepted connections
-disconnects         uint64  number of disconnect connections
-hits                uint64  number of hits
-misses              uint64  number of misses
-dels                uint64  number of delete requests
-==================  ======  ================================
+===========  ================================
+Name         Meaning
+===========  ================================
+nanoseconds  nanoseconds since server startup
+connects     number of accepted connections
+disconnects  number of disconnect connections
+hits         number of hits
+misses       number of misses
+dels         number of delete requests
+===========  ================================
 
 Key Dispatch
 ============

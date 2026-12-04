@@ -117,11 +117,9 @@ static void migrate(void *obj_from, struct slab_obj_offset soo_to, uint16_t size
 		struct hlist_node *first = to->borrower_list.first;
 		first->prev_next = &to->borrower_list.first;
 
-		struct hlist_node *curr;
-		hlist_for_each(curr, &to->borrower_list) {
-			struct conn *conn = container_of(curr, struct conn, kv_borrower);
-			conn->kv = to;
-		}
+		struct conn *curr;
+		hlist_for_each_entry(curr, &to->borrower_list, kv_borrower)
+			curr->kv = to;
 	}
 }
 

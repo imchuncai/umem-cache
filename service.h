@@ -5,8 +5,9 @@
 #define __UMEM_CACHE_SERVICE_H
 
 #include <stdlib.h>
+#include <stdint.h>
 
-void must_service_run(int port);
+void must_service_run(uint16_t port);
 
 /**
  * must - Check x and abort() on false

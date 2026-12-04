@@ -23,10 +23,9 @@ struct cluster {
 	struct member members[];
 };
 
-struct cluster *cluster_malloc(struct log *log, uint32_t leader);
+struct cluster *cluster_malloc(struct log *log, uint64_t leader);
 void cluster_free(struct cluster *cl);
 bool cluster_has_conn(const struct cluster *cl, const struct raft_conn *conn);
-struct log *log_malloc_change_available(
-		struct cluster *cl, const struct log *old, uint64_t term);
+struct log *log_malloc_change_available(struct cluster *cl, const struct log *old);
 
 #endif

@@ -115,6 +115,7 @@ static inline void list_fix(struct list_head *head)
 /**
  * list_for_each_entry_safe - Iterate over @head where @curr can be safely removed
  * @curr: the (struct *) entry to use as a loop cursor
+ * @temp: the (struct *) to use as temporary storage
  * @member: the name of the list_head within the struct
  */
 #define list_for_each_entry_safe(curr, temp, head, member)		       \
@@ -231,7 +232,31 @@ static inline void hlist_node_fix(struct hlist_node *node)
  * @temp: the (struct hlist_node *) to use as temporary storage
  */
 #define hlist_for_each_safe(curr, temp, head)				       \
-	for (curr = (head)->first; curr && ({ temp = curr->next; 1; });	       \
-		curr = temp)
+for (curr = (head)->first; curr && ({ temp = curr->next; 1; }); curr = temp)
+
+#define hlist_entry(ptr, type, member) ({				       \
+	ptr ? container_of(ptr, type, member) : NULL;			       \
+})
+
+/**
+ * hlist_for_each_entry	- Iterate over @head
+ * @curr: the (struct *) entry to use as a loop cursor
+ * @member: the name of the hlist_node within the struct
+ */
+#define hlist_for_each_entry(curr, head, member)			       \
+	for (curr = hlist_entry((head)->first, typeof(*(curr)), member);       \
+	     curr;							       \
+	     curr = hlist_entry((curr)->member.next, typeof(*(curr)), member))
+
+/**
+ * hlist_for_each_entry_safe - Iterate over @head where @curr can be safely removed
+ * @curr: the (struct *) entry to use as a loop cursor
+ * @temp: the (struct *) to use as temporary storage
+ * @member: the name of the hlist_node within the struct
+ */
+#define hlist_for_each_entry_safe(curr, temp, head, member) 		       \
+	for (curr = hlist_entry((head)->first, typeof(*curr), member);	       \
+	     curr && ({ temp = hlist_entry(curr->member.next, typeof(*curr), member); 1; }); \
+	     curr = temp)
 
 #endif

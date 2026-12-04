@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2025-2026, Shu De Zheng <imchuncai@gmail.com>. All Rights Reserved.
 
-#ifndef __UMEM_CACHE_RAFT_PROTO_H
-#define __UMEM_CACHE_RAFT_PROTO_H
+#ifndef __UMEM_CACHE_SERVICE_PROTO_H
+#define __UMEM_CACHE_SERVICE_PROTO_H
 
 #include "log.h"
 
-enum raft_cmd {
+enum service_cmd {
 	RAFT_CMD_CONNECT,
+	RAFT_CMD_CONFIG,
 	RAFT_CMD_LEADER,
 	RAFT_CMD_CLUSTER,
 	RAFT_CMD_AUTHORITY,
@@ -22,13 +23,13 @@ enum raft_cmd {
 	RAFT_CMD_CHANGE_CLUSTER,
 } __attribute__((__packed__));
 
-static_assert(sizeof(enum raft_cmd) == 1);
+static_assert(sizeof(enum service_cmd) == 1);
 static_assert(RAFT_CMD_CONNECT == 0);
 
 struct request_vote_req {
-	enum raft_cmd cmd;
+	enum service_cmd cmd;
 	bool pre_vote;
-	uint32_t candidate_id;
+	uint64_t candidate_id;
 	uint64_t term;
 	uint64_t log_index;
 	uint64_t log_term;
@@ -41,23 +42,23 @@ struct request_vote_res {
 } __attribute__((aligned(8)));
 
 struct append_log_req {
-	enum raft_cmd cmd;
+	enum service_cmd cmd;
 	enum log_type type;
 	uint64_t machines_size;
 	uint64_t term;
-	uint32_t leader_id;
-	uint32_t follower_id;
+	uint64_t leader_id;
+	uint64_t follower_id;
 	uint64_t log_index;
 	uint64_t log_term;
 	uint64_t version;
 	uint64_t next_machine_version;
-	uint32_t next_machine_id;
+	uint64_t next_machine_id;
 	uint32_t new_machine_nr;
-	uint64_t distinct_machines_n;
+	uint32_t distinct_machines_n;
 } __attribute__((aligned(8)));
 
 struct heartbeat_req {
-	enum raft_cmd cmd;
+	enum service_cmd cmd;
 	uint64_t term;
 } __attribute__((aligned(8)));
 
@@ -67,7 +68,7 @@ struct append_entry_res {
 } __attribute__((aligned(8)));
 
 struct change_cluster_req {
-	enum raft_cmd cmd;
+	enum service_cmd cmd;
 	uint64_t machines_size;
 } __attribute__((aligned(8)));
 
@@ -84,9 +85,20 @@ struct cluster_res {
 } __attribute__((aligned(8)));
 
 struct connect_req {
-	enum raft_cmd cmd;
+	enum service_cmd cmd;
 	uint32_t thread_id;
 } __attribute__((aligned(4)));
+
+struct config_res {
+	uint64_t version;
+	uint64_t mem_limit;
+	uint32_t thread_nr;
+	uint32_t tcp_timeout;
+	uint32_t max_conn;
+	bool raft;
+	bool joined_cluster;
+	bool admin;
+} __attribute__((aligned(8)));
 
 struct authority_approval {
 	uint64_t version;

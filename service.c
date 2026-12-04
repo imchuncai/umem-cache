@@ -8,119 +8,244 @@
 #include "socket.h"
 #include "epoll.h"
 #include "tls.h"
+#include "service_proto.h"
 
-struct service_conn {
-	int fd;
-	int unread;
-	unsigned char buffer[8];
+static struct config_res config;
 
+static void config_init()
+{
+	config.version = htole64(CONFIG_VERSION);
+	config.mem_limit = htole64(CONFIG_MEM_LIMIT);
+	config.thread_nr = htole32(CONFIG_THREAD_NR);
+	config.tcp_timeout = htole32(CONFIG_TCP_TIMEOUT);
+	config.max_conn = htole32(CONFIG_MAX_CONN);
+	config.raft = false;
+	config.joined_cluster = false;
+	config.admin = false;
+}
+
+enum server_conn_state {
+	SERVER_CONN_STATE_IN_CMD		= (0 << 3) + EPOLLIN,
+	SERVER_CONN_STATE_CONFIG_OUT		= (1 << 3) + EPOLLOUT,
 #ifdef CONFIG_KERNEL_TLS
-	struct tls_session session;
+	SERVER_CONN_STATE_TLS_DIVIDER		= (2 << 3) + 0,
+	SERVER_CONN_STATE_TLS_HANDSHAKE_IN	= (3 << 3) + EPOLLIN,
+	SERVER_CONN_STATE_TLS_HANDSHAKE_OUT	= (4 << 3) + EPOLLOUT,
 #endif
+} __attribute__((__packed__));
+
+#define SERVER_CONN_BUFFER_SIZE sizeof(struct connect_req)
+static_assert(SERVER_CONN_BUFFER_SIZE <= UINT8_MAX);
+
+struct server_conn {
+	int fd;
+	enum server_conn_state state;
+	uint8_t unio;
+	union {
+		struct connect_req connect_req;
+		unsigned char buffer[SERVER_CONN_BUFFER_SIZE];
+	#ifdef CONFIG_KERNEL_TLS
+		struct tls_session session;
+	#endif
+	};
 };
 
-static struct service_conn *service_conn_malloc(
-		int fd, struct in6_addr peer __attribute__((unused)))
+static void server_conn_free(struct server_conn *conn)
 {
-	struct service_conn *conn = malloc(sizeof(struct service_conn));
-	if (conn) {
-		conn->fd = fd;
-		conn->unread = 8;
+#ifdef CONFIG_KERNEL_TLS
+	if (conn->state > SERVER_CONN_STATE_TLS_DIVIDER)
+		tls_deinit(&conn->session);
+#endif
+	close(conn->fd);
+	free(conn);
+}
 
-	#ifdef CONFIG_KERNEL_TLS
+/**
+ * conn_check_read - Update @conn after a read
+ * @n: the return value from read()
+ * 
+ * @return: true on something is read, false otherwise
+ */
+static bool conn_check_read(struct server_conn *conn, ssize_t n)
+{
+	if (n > 0) {
+		assert(conn->unio >= (size_t)n);
+		conn->unio -= n;
+		return true;
+	}
+
+	if (n == 0 || errno != EWOULDBLOCK)
+		server_conn_free(conn);
+
+	return false;
+}
+
+/**
+ * conn_check_write - Update @conn after a write
+ * @n: the return value from write()
+ * 
+ * @return: true on something is written, false otherwise
+ */
+static bool conn_check_write(struct server_conn *conn, ssize_t n)
+{
+	if (n > 0) {
+		assert(conn->unio >= (size_t)n);
+		conn->unio -= n;
+		return true;
+	}
+
+	assert(n == -1);
+	if (errno != EWOULDBLOCK)
+		server_conn_free(conn);
+
+	return false;
+}
+
+/**
+ * conn_write - Write from @buffer to @conn
+ * 
+ * @return: true on something is written, false on nothing is written
+ */
+static bool conn_write(struct server_conn *conn, const unsigned char *buffer)
+{
+	assert(conn->unio > 0);
+	ssize_t n = send(conn->fd, buffer, conn->unio, MSG_NOSIGNAL);
+	return conn_check_write(conn, n);
+}
+
+/**
+ * conn_full_write - Write from @buffer to @conn
+ * 
+ * @return: true on full write, false on short write
+ */
+static bool conn_full_write(struct server_conn *conn, const unsigned char *buffer)
+{
+	return conn_write(conn, buffer) && conn->unio == 0;
+}
+
+static void change_to_in_cmd(struct server_conn *conn)
+{
+	conn->state = SERVER_CONN_STATE_IN_CMD;
+	conn->unio = SERVER_CONN_BUFFER_SIZE;
+}
+
+static void state_config_out(struct server_conn *conn)
+{
+	if (conn_full_write(conn, (unsigned char *)&config))
+		change_to_in_cmd(conn);
+}
+
+static void change_to_config_out(struct server_conn *conn)
+{
+	conn->state = SERVER_CONN_STATE_CONFIG_OUT;
+	conn->unio = sizeof(config);
+	state_config_out(conn);
+}
+
+static void state_in_cmd(struct server_conn *conn, int epfd)
+{
+	assert(conn->unio > 0);
+	uint64_t readed = SERVER_CONN_BUFFER_SIZE - conn->unio;
+	ssize_t n = read(conn->fd, conn->buffer + readed, conn->unio);
+	if (!conn_check_read(conn, n))
+		return;
+
+	readed = SERVER_CONN_BUFFER_SIZE - conn->unio;
+	enum service_cmd cmd = conn->buffer[0];
+	switch (cmd) {
+	case RAFT_CMD_CONNECT:
+		if (readed == sizeof(struct connect_req)) {
+			uint32_t thread_id = le32toh(conn->connect_req.thread_id);
+			if (thread_id >= CONFIG_THREAD_NR) {
+				server_conn_free(conn);
+				return;
+			}
+
+			epoll_del(epfd, conn->fd);
+			thread_dispatch(thread_id, conn->fd);
+			free(conn);
+		}
+		break;
+	case RAFT_CMD_CONFIG:
+		assert(readed == 1);
+		change_to_config_out(conn);
+		break;
+	default:
+		assert(0 == 1);
+		server_conn_free(conn);
+	}
+}
+
+#ifdef CONFIG_KERNEL_TLS
+struct server_conn *server_conn_malloc(int fd, struct in6_addr peer)
+{
+	struct server_conn *conn = malloc(sizeof(struct server_conn));
+	if (conn) {
 		if (!tls_init_server(&conn->session, fd, peer)) {
 			free(conn);
 			return NULL;
 		}
-	#endif
+
+		conn->fd = fd;
+		conn->state = SERVER_CONN_STATE_TLS_HANDSHAKE_IN;
 	}
 	return conn;
 }
 
-static void service_conn_free(struct service_conn *conn)
+static void state_tls_handshake(struct server_conn *conn, int epfd)
 {
-	close(conn->fd);
-#ifdef CONFIG_KERNEL_TLS
-	if (conn->session.session)
-		tls_deinit(&conn->session);
-#endif
-	free(conn);
-}
-
-static bool service_conn_full_read_connect_in(struct service_conn *conn)
-{
-	assert(conn->unread > 0);
-	int readed = 8 - conn->unread;
-	ssize_t n = read(conn->fd, conn->buffer + readed, conn->unread);
-	if (conn->unread == n)
-		return true;
-
-	if (n > 0)
-		conn->unread -= n;
-	else if (n == 0 || errno != EWOULDBLOCK)
-		service_conn_free(conn);
-
-	return false;
-}
-
-#ifdef CONFIG_KERNEL_TLS
-#define EPOLL_EVENTS (EPOLLIN | EPOLLOUT)
-
-static bool handshake(struct service_conn *conn)
-{
-	if (conn->session.session == NULL)
-		return true;
-
 	int ret = tls_handshake(&conn->session);
 	if (ret == GNUTLS_E_SUCCESS) {
 		tls_deinit(&conn->session);
-		conn->session.session = NULL;
-		return true;
+		change_to_in_cmd(conn);
+		state_in_cmd(conn, epfd);
+	} else if (ret != GNUTLS_E_AGAIN) {
+		server_conn_free(conn);
+	} else if (tls_record_require_write(&conn->session)) {
+		conn->state = SERVER_CONN_STATE_TLS_HANDSHAKE_OUT;
+	} else {
+		conn->state = SERVER_CONN_STATE_TLS_HANDSHAKE_IN;
 	}
-
-	if (ret != GNUTLS_E_AGAIN)
-		service_conn_free(conn);
-
-	return false;
 }
 #else
-#define EPOLL_EVENTS EPOLLIN
-#endif
-
-/**
- * read_thread_info - Read thread info and dispatch conn
- */
-static void read_thread_info(struct service_conn *conn, int epfd)
+struct server_conn *server_conn_malloc(int fd, struct in6_addr)
 {
-#ifdef CONFIG_KERNEL_TLS
-	if (!handshake(conn))
-		return;
-#endif
-
-	if (!service_conn_full_read_connect_in(conn))
-		return;
-
-	unsigned char cmd = conn->buffer[0];
-	uint32_t thread_id = le32toh(*(uint32_t *)(conn->buffer + 4));
-	if (cmd > 0 || thread_id >= CONFIG_THREAD_NR) {
-		service_conn_free(conn);
-		return;
+	struct server_conn *conn = malloc(sizeof(struct server_conn));
+	if (conn) {
+		conn->fd = fd;
+		conn->state = SERVER_CONN_STATE_IN_CMD;
+		conn->unio = SERVER_CONN_BUFFER_SIZE;
 	}
-
-	epoll_del(epfd, conn->fd);
-	thread_dispatch(thread_id, conn->fd);
-#ifdef CONFIG_KERNEL_TLS
-	assert(conn->session.session == NULL);
+	return conn;
+}
 #endif
-	free(conn);
+
+static void process_conn(struct server_conn *conn, int epfd)
+{
+	switch (conn->state) {
+	case SERVER_CONN_STATE_IN_CMD:
+		state_in_cmd(conn, epfd);
+		break;
+	case SERVER_CONN_STATE_CONFIG_OUT:
+		state_config_out(conn);
+		break;
+#ifdef CONFIG_KERNEL_TLS
+	case SERVER_CONN_STATE_TLS_HANDSHAKE_IN:
+	case SERVER_CONN_STATE_TLS_HANDSHAKE_OUT:
+		state_tls_handshake(conn, epfd);
+		break;
+	case SERVER_CONN_STATE_TLS_DIVIDER:
+		__builtin_unreachable();
+#endif
+	}
 }
 
 /**
- * accept_new_conn - Accept new connections from @sockfd and add to @epfd
+ * _accept - Accept new connections from @sockfd and add to @epfd
  * 
  * @return: true on success, false on failure
  */
-static bool accept_new_conn(int sockfd, int epfd)
+static bool _accept(int sockfd, int epfd)
 {
 	while (true) {
 		struct in6_addr peer;
@@ -128,19 +253,21 @@ static bool accept_new_conn(int sockfd, int epfd)
 		if (fd == -1)
 			return errno == EWOULDBLOCK;
 
-		struct service_conn *conn = service_conn_malloc(fd, peer);
+		struct server_conn *conn = server_conn_malloc(fd, peer);
 		if (conn == NULL)
 			close(fd);
-		else if (!__epoll_add(epfd, fd, (uint64_t)conn, EPOLL_EVENTS))
-			service_conn_free(conn);
+		else if (!epoll_add(epfd, fd, (uint64_t)conn))
+			server_conn_free(conn);
 	}
 }
 
-#define MAX_EPOLL_EVENTS 64
-static struct epoll_event events[MAX_EPOLL_EVENTS];
+#define MAX_EVENTS 64
+static struct epoll_event events[MAX_EVENTS] __attribute__((aligned(CACHE_LINE_SIZE)));
 
-void must_service_run(int port)
+void must_service_run(uint16_t port)
 {
+	config_init();
+
 	int epfd = epoll_create1(0);
 	must(epfd != -1);
 
@@ -155,19 +282,19 @@ void must_service_run(int port)
 			sleep(3);
 			fd = listen_port(port, epfd, 0);
 			/* in case listen failed, don't wait epoll */
-			n = epoll_wait(epfd, events, MAX_EPOLL_EVENTS, 0);
+			n = epoll_wait(epfd, events, MAX_EVENTS, 0);
 		} else {
-			n = epoll_wait(epfd, events, MAX_EPOLL_EVENTS, -1);
+			n = epoll_wait(epfd, events, MAX_EVENTS, -1);
 		}
 
 		for (int i = 0; i < n; i++) {
 			if (events[i].data.ptr) {
-				struct service_conn *conn = events[i].data.ptr;
-				if (events[i].events & ~EPOLL_EVENTS)
-					service_conn_free(conn);
-				else
-					read_thread_info(conn, epfd);
-			} else if (!accept_new_conn(fd, epfd)) {
+				struct server_conn *conn = events[i].data.ptr;
+				if (events[i].events & ~(EPOLLIN | EPOLLOUT))
+					server_conn_free(conn);
+				else if (events[i].events & conn->state)
+					process_conn(conn, epfd);
+			} else if (!_accept(fd, epfd)) {
 				close(fd);
 				fd = -1;
 			}

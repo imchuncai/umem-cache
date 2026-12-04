@@ -18,9 +18,6 @@ static_assert(THREAD_MAX_CONN <= INT32_MAX);
 
 /**
  * thread -
- * @epfd: the epoll file descriptor that manages IO events for this thread
- * @__warmed_up: used for cluster growth. we call thread is warmed up once we
- * reclaim memory from it, be aware of main thread will read it.
  * @memory: memory manager
  * @s_lru_size: number of enabled kv on s_lru
  * @s_lru_head: for S3-FIFO algorithm and enabled kv only
@@ -31,11 +28,6 @@ static_assert(THREAD_MAX_CONN <= INT32_MAX);
  * WARN: @events should be the last member, it is required by MAX_EVENTS
  */
 struct thread {
-	int epfd;
-#ifdef CONFIG_RAFT
-	bool __warmed_up;
-#endif
-
 	struct timespec stats_from;
 	struct stats stats;
 
@@ -59,7 +51,7 @@ bool threads_run();
 void thread_dispatch(uint32_t id, int fd);
 
 #ifdef CONFIG_RAFT
-bool threads_warmed_up();
+bool server_warmed_up();
 #endif
 
 #endif

@@ -15,6 +15,7 @@
 #include "debug.h"
 
 static struct thread threads[CONFIG_THREAD_NR];
+static int thread_epfd[CONFIG_THREAD_NR];
 
 #define SIZE_TO_IDX_IDX(size)	(((size) + 7 - KV_CACHE_OBJ_SIZE_MIN) >> 3)
 #define KV_CACHE_IDX_LEN	(SIZE_TO_IDX_IDX(KV_CACHE_OBJ_SIZE_MAX) + 1)
@@ -125,28 +126,6 @@ static struct kv_cache *kv_cache_get(struct thread *t, uint64_t size)
 	return cache;
 }
 
-#ifdef CONFIG_RAFT
-static void warmed_up(struct thread *t)
-{
-	if (!t->__warmed_up)
-		WRITE_ONCE(t->__warmed_up, true);
-}
-
-static bool thread_warmed_up(struct thread *t)
-{
-	return READ_ONCE(t->__warmed_up);
-}
-
-bool threads_warmed_up()
-{
-	for (int i = 0; i < CONFIG_THREAD_NR; i++) {
-		if (thread_warmed_up(threads + i))
-			return true;
-	}
-	return false;
-}
-#endif
-
 static void kv_enable(struct thread *t, struct conn *conn)
 {
 	struct kv *kv = conn->kv;
@@ -200,13 +179,23 @@ static void kv_free(struct thread *t, struct kv *kv)
 	}
 }
 
+#ifdef CONFIG_RAFT
+static bool warmed_up = false;
+
+bool server_warmed_up()
+{
+	return READ_ONCE(warmed_up);
+}
+#endif
+
 /**
  * reclaim_lru - Reclaim one kv from lru
  */
 static bool reclaim_lru(struct thread *t)
 {
 #ifdef CONFIG_RAFT
-	warmed_up(t);
+	if (!READ_ONCE(warmed_up))
+		WRITE_ONCE(warmed_up, true);
 #endif
 
 	struct list_head *lru_head;
@@ -670,28 +659,21 @@ static void cmd_stats(struct thread *t, struct conn *conn)
 	conn->state = CONN_STATE_OUT_STATS;
 	conn->unio = sizeof(struct stats_res);
 
-	struct stats_res *res = &conn->stats_res;
-	res->size = htole32(sizeof(struct stats_res) - 4);
-	res->config_thread_nr = htole32(CONFIG_THREAD_NR);
-	res->config_tcp_timeout = htole32(CONFIG_TCP_TIMEOUT);
-	res->config_max_conn = htole32(CONFIG_MAX_CONN);
-	res->config_mem_limit = htole64(CONFIG_MEM_LIMIT);
-	res->version = htole64(CONFIG_VERSION);
 
 	struct timespec ts;
 	int ret __attribute__((unused)) = clock_gettime(CLOCK_BOOTTIME, &ts);
 	assert(ret == 0);
-	res->nanoseconds = (uint64_t)ts.tv_nsec - (uint64_t)t->stats_from.tv_nsec +
+	uint64_t nanoseconds = (uint64_t)ts.tv_nsec - (uint64_t)t->stats_from.tv_nsec +
 		((uint64_t)ts.tv_sec - (uint64_t)t->stats_from.tv_sec) * 1000000000ULL;
 
-
-	res->stats = t->stats;
-	struct stats *s = &res->stats;
-	s->connects = htole64(s->connects);
-	s->disconnects = htole64(s->disconnects);
-	s->hits = htole64(s->hits);
-	s->misses = htole64(s->misses);
-	s->dels = htole64(s->dels);
+	struct stats *s = &t->stats;
+	struct stats_res *res = &conn->stats_res;
+	res->nanoseconds = htole64(nanoseconds);
+	res->stats.connects = htole64(s->connects);
+	res->stats.disconnects = htole64(s->disconnects);
+	res->stats.hits = htole64(s->hits);
+	res->stats.misses = htole64(s->misses);
+	res->stats.dels = htole64(s->dels);
 
 	state_out_stats(t, conn);
 }
@@ -910,17 +892,16 @@ static void process_conn(struct thread *t, struct conn *conn)
 
 void thread_dispatch(uint32_t id, int fd)
 {
-	struct thread *t = threads + id;
-	if (!epoll_add_out(t->epfd, fd, ((uint64_t)fd << 32) | 1))
+	if (!epoll_add_out(thread_epfd[id], fd, ((uint64_t)fd << 32) | 1))
 		close(fd);
 }
 
-static void thread_accept(struct thread *t, int fd)
+static void thread_accept(struct thread *t, int epfd, int fd)
 {
 	stats_connected(&t->stats);
 	struct conn *conn = conn_malloc(t, fd);
 	if (conn) {
-		epoll_mod(t->epfd, fd, (uint64_t)conn);
+		epoll_mod(epfd, fd, (uint64_t)conn);
 	} else {
 		stats_disconnected(&t->stats);
 		close(fd);
@@ -933,11 +914,9 @@ static void clock_service(struct thread *t, int timerfd)
 	size_t n __attribute__((unused)) = read(timerfd, &exp, sizeof(exp));
 	assert(n == sizeof(exp));
 
-	struct hlist_node *curr, *temp;
-	hlist_for_each_safe(curr, temp, &t->clock_death) {
-		struct conn *conn = container_of(curr, struct conn, clock);
-		change_to_free(t, conn);
-	}
+	struct conn *curr, *temp;
+	hlist_for_each_entry_safe(curr, temp, &t->clock_death, clock)
+		change_to_free(t, curr);
 
 	if (!hlist_empty(&t->clock_probation)) {
 		t->clock_death = t->clock_probation;
@@ -954,16 +933,16 @@ static_assert(MAX_EVENTS >= THREAD_MAX_CONN);
 /**
  * grab_epoll_events - Grab events from epoll
  */
-static void grab_epoll_events(struct thread *t)
+static void grab_epoll_events(struct thread *t, int epfd)
 {
 	struct epoll_event *events = t->events;
-	int n = epoll_wait(t->epfd, events, MAX_EVENTS, -1);
+	int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
 	for (int i = 0; i < n; i++) {
 		static_assert(__alignof__(struct conn) % 8 == 0);
 
 		if (events[i].data.u64 & 1) {
 			/* main thread distribute socket fd to us */
-			thread_accept(t, events[i].data.u64 >> 32);
+			thread_accept(t, epfd, events[i].data.u64 >> 32);
 		} else if (events[i].data.u64 & 2) {
 			/* this is a clock service */
 			clock_service(t, events[i].data.u64 >> 32);
@@ -978,13 +957,12 @@ static void grab_epoll_events(struct thread *t)
 		}
 	}
 
-	struct hlist_node *curr, *temp;
-	hlist_for_each_safe(curr, temp, &t->conn_free_list) {
+	struct conn *curr, *temp;
+	hlist_for_each_entry_safe(curr, temp, &t->conn_free_list, free_node) {
 		stats_disconnected(&t->stats);
 
-		struct conn *conn = container_of(curr, struct conn, free_node);
-		close(conn->fd);
-		fixed_mem_cache_free(&t->conn_cache, conn);
+		close(curr->fd);
+		fixed_mem_cache_free(&t->conn_cache, curr);
 	}
 	hlist_head_init(&t->conn_free_list);
 }
@@ -992,14 +970,15 @@ static void grab_epoll_events(struct thread *t)
 static void *loop_forever(void *ptr)
 {
 	struct thread *t = ptr;
+	int epfd = thread_epfd[t - threads];
 	while (true) {
-		debug_printf("--------------loop: %d--------------\n", t->epfd);
-		grab_epoll_events(t);
+		debug_printf("--------------loop: %d--------------\n", epfd);
+		grab_epoll_events(t, epfd);
 	}
 	__builtin_unreachable();
 }
 
-static bool thread_create_clock_service(struct thread *t)
+static bool thread_create_clock_service(int epfd)
 {
 	int timerfd = timerfd_create(CLOCK_BOOTTIME, 0);
 	if (timerfd == -1)
@@ -1014,22 +993,15 @@ static bool thread_create_clock_service(struct thread *t)
 		return false;
 	}
 
-	if (epoll_add_in(t->epfd, timerfd, ((uint64_t)timerfd << 32) | 2))
+	if (epoll_add_in(epfd, timerfd, ((uint64_t)timerfd << 32) | 2))
 		return true;
 
 	close(timerfd);
 	return false;
 }
 
-static bool thread_init(struct thread *t)
+static bool thread_init(struct thread *t, int epfd)
 {
-	t->epfd = epoll_create1(0);
-	if (t->epfd == -1)
-		return false;
-
-#ifdef CONFIG_RAFT
-	t->__warmed_up = false;
-#endif
 	stats_init(&t->stats);
 	memory_init(&t->memory, THREAD_MAX_MEM >> PAGE_SHIFT);
 	hlist_head_init(&t->conn_free_list);
@@ -1043,14 +1015,18 @@ static bool thread_init(struct thread *t)
 							THREAD_MAX_CONN);
 
 	return clock_gettime(CLOCK_BOOTTIME, &t->stats_from) == 0 &&
-		thread_create_clock_service(t) &&
+		thread_create_clock_service(epfd) &&
 		hash_table_init(&t->hash_table, &t->memory);
 }
 
-static bool thread_run(struct thread *t)
+static bool thread_epfd_init()
 {
-	pthread_t tid;
-	return thread_init(t) && pthread_create(&tid, NULL, loop_forever, t) == 0;
+	for (uint32_t i = 0; i < CONFIG_THREAD_NR; i++) {
+		thread_epfd[i] = epoll_create1(0);
+		if (thread_epfd[i] == -1)
+			return false;
+	}
+	return true;
 }
 
 bool threads_run()
@@ -1059,8 +1035,16 @@ bool threads_run()
 	kv_cache_idx_generate_print();
 #endif
 
+	if (!thread_epfd_init())
+		return false;
+
 	for (uint32_t i = 0; i < CONFIG_THREAD_NR; i++) {
-		if (!thread_run(&threads[i]))
+		struct thread *t = threads + i;
+		if (!thread_init(t, thread_epfd[i]))
+			return false;
+
+		pthread_t tid;
+		if (pthread_create(&tid, NULL, loop_forever, t) != 0)
 			return false;
 	}
 	return true;

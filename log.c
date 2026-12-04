@@ -63,15 +63,13 @@ struct log *log_malloc_unstable(uint32_t old_n, uint32_t new_n)
 	return log;
 }
 
-static void __log_complete_unstable(
-			struct log *log, const struct log *old, uint64_t term)
+static void __log_complete_unstable(struct log *log, const struct log *old)
 {
 	log->index = old->index + 1;
-	log->term = term;
+	log->term = old->term;
 	log->version = old->version;
 	log->next_machine_version = old->next_machine_version;
 	log->next_machine_id = old->next_machine_id;
-	machines_copy(log->machines, old->machines, old->old_n);
 }
 
 static void log_machine_reset_version(struct log *log, struct machine *m)
@@ -80,16 +78,19 @@ static void log_machine_reset_version(struct log *log, struct machine *m)
 	log->next_machine_version++;
 }
 
-struct log *log_malloc_grow_complete(const struct log *transform, uint64_t term)
+struct log *log_malloc_grow_complete(struct log *transform)
 {
 	uint32_t n = transform->old_n;
 	struct log *log = log_malloc_unstable(n, n);
 	if (log) {
-		__log_complete_unstable(log, transform, term);
+		__log_complete_unstable(log, transform);
 		log->type = LOG_TYPE_GROW_COMPLETE;
 
+		struct machine *tmp_machines = log->machines;
 		struct machine *new_machines = log->machines + n;
-		machines_copy(new_machines, log->machines, n);
+		struct machine *old_machines = transform->machines;
+		machines_copy(tmp_machines, old_machines, n);
+		machines_copy(new_machines, old_machines, n);
 		uint32_t k = n >> 1;
 		for (uint32_t i = 0; i < k; i++)
 			log_machine_reset_version(log, new_machines + i);
@@ -129,9 +130,14 @@ bool log_at_least_up_to_date(const struct log *log, uint64_t index, uint64_t ter
 	return term > log->term || (term == log->term && index >= log->index);
 }
 
+static void log_machine_set_order(struct machine *m, uint32_t order)
+{
+	m->order = htole32(order);
+}
+
 static void log_machine_set_id(struct log *log, struct machine *m)
 {
-	m->id =htole32(log->next_machine_id);
+	m->id = htole64(log->next_machine_id);
 	log->next_machine_id++;
 }
 
@@ -151,21 +157,38 @@ static bool sorted_by_addr_duplate(struct machine *machines, uint32_t n)
 	return false;
 }
 
-bool log_complete_init(struct log *log)
+uint64_t log_complete_init(struct log *log)
 {
-	for (uint32_t i = 0; i < log->old_n; i++)
-		log_machine_init(log, log->machines + i);
+	uint32_t n = log->old_n;
+	struct machine *machines = log->machines;
+	struct machine leader = machines[0];
+	machines_sort_by_addr(machines, n);
+	if (sorted_by_addr_duplate(machines, n))
+		return 0;
 
-	machines_sort_by_addr(log->machines, log->old_n);
-	return !sorted_by_addr_duplate(log->machines, log->old_n);
+	for (uint32_t i = 0; i < n; i++) {
+		log_machine_init(log, machines + i);
+		log_machine_set_order(machines + i, i);
+	}
+
+	const struct machine *ret = machines_search_addr(machines, n, &leader);
+	assert(machine_id(ret) > 0);
+	return machine_id(ret);
 }
 
 static bool __log_complete_adjust(struct log *log, struct log *old_log)
 {
 	const uint32_t n = log->old_n;
-	machines_sort_by_addr(log->machines, n);
-	struct machine *old_machines = old_log->machines;
+	struct machine *tmp_machines = log->machines;
 	struct machine *new_machines = log->machines + n;
+	struct machine *old_machines = old_log->machines;
+	machines_copy(tmp_machines, new_machines, n);
+	machines_sort_by_addr(tmp_machines, n);
+	if (sorted_by_addr_duplate(tmp_machines, n))
+		return false;
+
+	machines_copy(tmp_machines, old_machines, n);
+	machines_sort_by_addr(tmp_machines, n);
 	uint32_t keeps = 0;
 	uint32_t new_n = 0;
 	for (uint32_t i = 0; i < n; i++) {
@@ -176,7 +199,7 @@ static bool __log_complete_adjust(struct log *log, struct log *old_log)
 			keeps++;
 		} else {
 			const struct machine *m;
-			m = machines_search_addr(new, log->machines, n);
+			m = machines_search_addr(tmp_machines, n, new);
 			if (m) {
 				machine_copy(new, m);
 			} else {
@@ -188,12 +211,12 @@ static bool __log_complete_adjust(struct log *log, struct log *old_log)
 	if (keeps == n || keeps < n / 2)
 		return false;
 
-	machines_copy(log->machines, new_machines, n);
-	machines_sort_by_addr(log->machines, n);
-	if (sorted_by_addr_duplate(log->machines, n))
-		return false;
-
-	machines_copy(log->machines, old_machines, n);
+	uint32_t *order = (uint32_t *)tmp_machines;
+	machines_get_order(new_machines, n, order);
+	for (uint32_t i = 0; i < n; i++) {
+		log_machine_set_order(new_machines + i, order[i]);
+	}
+	machines_copy(tmp_machines, old_machines, n);
 
 	struct machine *old = old_machines;
 	struct machine *new = new_machines;
@@ -215,24 +238,34 @@ static bool __log_complete_adjust(struct log *log, struct log *old_log)
 			log_machine_reset_version(log, new);
 	}
 
-	log->distinct_machines_n = (uint64_t)n + new_n;
+	log->distinct_machines_n = n + new_n;
 	return true;
 }
 
-static bool __log_complete_shrink(struct log *log)
+static bool __log_complete_shrink(struct log *log, struct log *old)
 {
-	if (machines_cmp(log->machines, log->machines + log->old_n, log->new_n))
+	struct machine *tmp_machines = log->machines;
+	struct machine *new_machines = log->machines + old->old_n;
+	struct machine *old_machines = old->machines;
+	if (machines_cmp(old_machines, new_machines, log->new_n))
 		return false;
 
+	uint32_t *order = (uint32_t *)tmp_machines;
+	machines_get_order(new_machines, log->new_n, order);
+	for (uint32_t i = 0; i < log->new_n; i++) {
+		log_machine_set_order(new_machines + i, order[i]);
+	}
+	machines_copy(tmp_machines, old_machines, old->old_n);
 	log->distinct_machines_n = log->old_n;
 	return true;
 }
 
-static bool __log_complete_grow(struct log *log)
+static bool __log_complete_grow(struct log *log, struct log *old)
 {
 	uint32_t n = log->old_n;
-	struct machine *old_machines = log->machines;
+	struct machine *tmp_machines = log->machines;
 	struct machine *new_machines = log->machines + n;
+	struct machine *old_machines = old->machines;
 	if (machines_cmp(new_machines, old_machines, n))
 		return false;
 
@@ -241,11 +274,12 @@ static bool __log_complete_grow(struct log *log)
 	if (sorted_by_addr_duplate(machines, n))
 		return false;
 
-	machines_sort_by_addr(old_machines, n);
+	machines_copy(tmp_machines, old_machines, n);
+	machines_sort_by_addr(tmp_machines, n);
 	uint32_t i = 0;
 	uint32_t j = 0;
 	while (i < n && j < n) {
-		int cmp = machine_addr_cmp(old_machines + i, machines + j);
+		int cmp = machine_addr_cmp(tmp_machines + i, machines + j);
 		if (cmp < 0)
 			i++;
 		else if (cmp > 0)
@@ -253,37 +287,37 @@ static bool __log_complete_grow(struct log *log)
 		else
 			return false;
 	}
-	machines_copy(old_machines, new_machines, n);
+	machines_copy(tmp_machines, old_machines, n);
 
-	for (uint32_t i = 0; i < n; i++)
+	for (uint32_t i = 0; i < n; i++) {
 		log_machine_init(log, machines + i);
-
+		log_machine_set_order(machines + i, n + i);
+	}
 	log->distinct_machines_n = log->new_n;
 	return true;
 }
 
-bool log_complete_change(struct log *log, struct log *old, uint64_t term)
+bool log_complete_change(struct log *log, struct log *old)
 {
-	__log_complete_unstable(log, old, term);
+	__log_complete_unstable(log, old);
 
 	if (log->new_n == log->old_n) {
 		log->type = LOG_TYPE_ADJUST;
 		return __log_complete_adjust(log, old);
 	} else if (log->new_n == (log->old_n >> 1)) {
 		log->type = LOG_TYPE_SHRINK;
-		return __log_complete_shrink(log);
+		return __log_complete_shrink(log, old);
 	} else if (log->new_n == (log->old_n << 1)) {
 		log->type = LOG_TYPE_GROW;
-		return __log_complete_grow(log);
+		return __log_complete_grow(log, old);
 	} else {
 		return false;
 	}
 }
 
-void log_complete_change_available(
-		struct log *log, const struct log *old_log, uint64_t term)
+void log_complete_change_available(struct log *log, const struct log *old_log)
 {
-	__log_complete_unstable(log, old_log, term);
+	__log_complete_unstable(log, old_log);
 	if (old_log->type == LOG_TYPE_OLD) {
 		log->type = LOG_TYPE_CHANGE_AVAILABLE;
 	} else {
@@ -294,6 +328,7 @@ void log_complete_change_available(
 	uint32_t n = log->old_n;
 	struct machine *old_machines = log->machines;
 	struct machine *new_machines = log->machines + n;
+	machines_copy(old_machines, old_log->machines, n);
 	assert(machines_cmp(old_machines, new_machines, n));
 
 	struct machine *old = old_machines;
@@ -319,17 +354,21 @@ void log_complete_change_available(
 	log->distinct_machines_n = n;
 }
 
-const struct machine *log_machines_find(const struct log *log, uint32_t id)
+const struct machine *log_machines_search_old(const struct log *log, uint64_t id)
 {
-	return machines_find(log->machines, log->old_n + log->new_n, id);
+	return machines_search(log->machines, log->old_n, id);
 }
 
-const struct machine *log_machines_find_old(const struct log *log, uint32_t id)
+const struct machine *log_machines_search_new(const struct log *log, uint64_t id)
 {
-	return machines_find(log->machines, log->old_n, id);
+	return machines_search(log->machines + log->old_n, log->new_n, id);
 }
 
-const struct machine *log_machines_find_new(const struct log *log, uint32_t id)
+const struct machine *log_machines_search(const struct log *log, uint64_t id)
 {
-	return machines_find(log->machines + log->old_n, log->new_n, id);
+	const struct machine *m = log_machines_search_old(log, id);
+	if (m)
+		return m;
+
+	return log_machines_search_new(log, id);
 }

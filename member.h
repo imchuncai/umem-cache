@@ -13,11 +13,11 @@
 #define MEMBER_IN_NEW(type)	((type) >> 1)
 
 struct member {
-	uint32_t id;
-	char unstable_round;
-	unsigned char type;
-	in_port_t sin6_port;
+	uint64_t id;
 	struct in6_addr sin6_addr;
+	in_port_t sin6_port;
+	unsigned char type;
+	char unstable_round;
 	bool available;
 
 	bool responded_heartbeat;
@@ -29,8 +29,7 @@ struct member {
 	uint64_t match_index;
 };
 
-const char *member_string_address(const struct member *m, char str[INET6_ADDRSTRLEN]);
-struct member *members_search_id(struct member *members, uint32_t n, uint32_t id);
-uint32_t members_init(struct member *members, struct log *log, uint32_t leader);
+struct member *members_search_id(struct member *members, uint32_t n, uint64_t id);
+uint32_t members_init(struct member *members, struct log *log, uint64_t leader);
 
 #endif

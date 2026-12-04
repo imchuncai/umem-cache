@@ -14,7 +14,7 @@
  * 
  * @return: socket fd on success, or -1 on failure
  */
-int listen_port(int port, int epfd, uint64_t event_u64)
+int listen_port(uint16_t port, int epfd, uint64_t event_u64)
 {
 	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
 	if (fd == -1)

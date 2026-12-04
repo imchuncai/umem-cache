@@ -6,7 +6,7 @@
 
 #include <sys/epoll.h>
 #include <sys/uio.h>
-#include "raft_proto.h"
+#include "service_proto.h"
 #include "tls.h"
 #include "list.h"
 
@@ -36,18 +36,19 @@ enum raft_conn_state {
 	RAFT_CONN_STATE_TLS_SERVER_DIVIDER	= (16 << 3) + 0,
 #endif
 	RAFT_CONN_STATE_IN_CMD			= (17 << 3) + EPOLLIN,
-	RAFT_CONN_STATE_CHANGE_CLUSTER_OUT	= (18 << 3) + EPOLLOUT,
-	RAFT_CONN_STATE_VOTE_OUT		= (19 << 3) + EPOLLOUT,
-	RAFT_CONN_STATE_RECV_ENTRY_OUT		= (20 << 3) + EPOLLOUT,
-	RAFT_CONN_STATE_RECV_LOG_IN		= (21 << 3) + EPOLLIN  + EPOLLLOG,
-	RAFT_CONN_STATE_LEADER_OUT		= (22 << 3) + EPOLLOUT,
-	RAFT_CONN_STATE_CLUSTER_OUT		= (23 << 3) + EPOLLOUT + EPOLLLOG,
-	RAFT_CONN_STATE_INIT_CLUSTER_IN		= (24 << 3) + EPOLLIN  + EPOLLLOG,
-	RAFT_CONN_STATE_CHANGE_CLUSTER_IN	= (25 << 3) + EPOLLIN  + EPOLLLOG,
+	RAFT_CONN_CONFIG_OUT			= (18 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_CHANGE_CLUSTER_OUT	= (19 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_VOTE_OUT		= (20 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_RECV_ENTRY_OUT		= (21 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_RECV_LOG_IN		= (22 << 3) + EPOLLIN  + EPOLLLOG,
+	RAFT_CONN_STATE_LEADER_OUT		= (23 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_CLUSTER_OUT		= (24 << 3) + EPOLLOUT + EPOLLLOG,
+	RAFT_CONN_STATE_INIT_CLUSTER_IN		= (25 << 3) + EPOLLIN  + EPOLLLOG,
+	RAFT_CONN_STATE_CHANGE_CLUSTER_IN	= (26 << 3) + EPOLLIN  + EPOLLLOG,
 
-	RAFT_CONN_STATE_AUTHORITY_DIVIDER	= (26 << 3) + 0,
-	RAFT_CONN_STATE_AUTHORITY_PENDING	= (27 << 3) + EPOLLIN,
-	RAFT_CONN_STATE_AUTHORITY_OUT		= (28 << 3) + EPOLLOUT,
+	RAFT_CONN_STATE_AUTHORITY_DIVIDER	= (27 << 3) + 0,
+	RAFT_CONN_STATE_AUTHORITY_PENDING	= (28 << 3) + EPOLLIN,
+	RAFT_CONN_STATE_AUTHORITY_OUT		= (29 << 3) + EPOLLOUT,
 } __attribute__((__packed__));
 
 struct raft_conn {
@@ -66,10 +67,11 @@ struct raft_conn {
 		struct leader_res leader_res;
 		struct cluster_res cluster_res;
 		struct connect_req connect_req;
+		struct config_res config_res;
 		unsigned char buffer[RAFT_CONN_BUFFER_SIZE];
 		struct {
 			struct authority_approval authority_approval;
-			struct list_head authority;
+			struct hlist_node authority;
 			uint64_t authority_pending_nr;
 			uint64_t authority_processing_nr;
 			uint64_t authority_succeed_nr;

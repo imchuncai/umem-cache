@@ -137,8 +137,22 @@ CONNECT
 	[command] [reserved] [thread-id] [error]
 	[   1   ] [   3    ] [    4    ] [  1  ]
 
-	注意：[command]必须设为0
+	注意：[command]为0
 	注意：[error]总是0
+
+CONFIG
+------
+::
+
+	[  OUT  ] [                     IN                      ]
+	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
+
+	[                        IN                         ]
+	[max_conn] [raft] [joined_cluster] [admin] [reserved]
+	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
+
+	NOTE: [command]为1
 
 客户端协议 (编译参数包含RAFT)
 =========================
@@ -146,7 +160,7 @@ CONNECT
 - 除非另有规定，否则该协议为小端字节序
 - 客户端应使用基于ipv6的tcp连接到服务器
 - 如果协议标签包含(ADMIN)，客户端应使用管理员端口（运行端口号 + 1）
-- command编码请查看 `raft_proto.h <https://github.com/imchuncai/umem-cache/tree/master/raft_proto.h>`_
+- command编码请查看 `service_proto.h <https://github.com/imchuncai/umem-cache/tree/master/service_proto.h>`_
 - 缓存工作流请查看 `consistency.rst <https://github.com/imchuncai/umem-cache/tree/master/Documentation/translations/zh_CN/consistency.rst>`_
 
 CONNECT
@@ -159,12 +173,24 @@ CONNECT
 
 	注意：[error]总是0
 
+CONFIG
+------
+::
+
+	[  OUT  ] [                     IN                      ]
+	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
+
+	[                        IN                         ]
+	[max_conn] [raft] [joined_cluster] [admin] [reserved]
+	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
+
 =MACHINE=
 ---------
 ::
 
-	[sin6-address] [sin6-port] [reserved] [id] [stability] [version]
-	[     16     ] [    2    ] [   2    ] [4 ] [    8    ] [   8   ]
+	[sin6-address] [sin6-port] [reserved] [order] [id] [stability] [version]
+	[     16     ] [    2    ] [   2    ] [  4  ] [8 ] [    8    ] [   8   ]
 
 	警告：sin6-port使用网络字节序，也就是大端序
 	注意：[stability]的值越小表示机器越稳定
@@ -176,7 +202,7 @@ REQUEST-VOTE (INTERNAL)
 
 	[                                   OUT                                    ]
 	[command] [pre-vote] [reserved] [candidate-id] [term] [log-index] [log-term]
-	[   1   ] [   1    ] [   2    ] [     4      ] [ 8  ] [    8    ] [   8    ]
+	[   1   ] [   1    ] [   6    ] [     8      ] [ 8  ] [    8    ] [   8    ]
 
 	[                 IN                 ]
 	[term] [granted] [pre-vote] [reserved]
@@ -188,15 +214,15 @@ APPEND-LOG (INTERNAL)
 
 	[                                   OUT                                    ]
 	[command] [type] [reserved] [machines-size] [term] [leader-id] [follower-id]
-	[   1   ] [ 1  ] [   6    ] [      8      ] [ 8  ] [    4    ] [     4     ]
+	[   1   ] [ 1  ] [   6    ] [      8      ] [ 8  ] [    8    ] [     8     ]
 
 	[                                  OUT                                  ]
 	[log-index] [log-term] [version] [next-machine-version] [next-machine-id]
-	[    8    ] [   8    ] [   8   ] [         8          ] [       4       ]
+	[    8    ] [   8    ] [   8   ] [         8          ] [       8       ]
 
 	[                        OUT                         ] [           IN            ]
 	[new-machine-nr] [distinct_machines_n] [   machines  ] [term] [applied] [reserved]
-	[      4       ] [         8         ] [=MACHINE= * n] [ 8  ] [   1   ] [   7    ]
+	[      4       ] [         4         ] [=MACHINE= * n] [ 8  ] [   1   ] [   7    ]
 
 HEARTBEAT / LOG-APPLIED-CHECK (INTERNAL)
 ----------------------------------------
@@ -214,6 +240,9 @@ INIT-CLUSTER / CHANGE-CLUSTER (ADMIN)
 	[command] [reserved] [machines-size] [   machines  ] [error]
 	[   1   ] [   7    ] [      8      ] [=MACHINE= * n] [  1  ]
 
+	警告：集群初始化时，请确保请求发送至的是第一台机器
+	警告：对于新增的机器，建议先确认它们尚未获知主节点的信息
+	警告：非新增的机器，其数据应与CLUSTER响应中的数据保持一致
 	注意：[error]总是0, 客户端需要检查集群是否确实变更
 	注意：n要求为2的幂次并且最小为4
 	注意：不允许使用重复的机器
@@ -298,29 +327,20 @@ CMD-STATS
 ---------
 ::
 
-	        [          IN           ]
-	[=CMD=] [stats_size] [  stats   ]
-	        [    4     ] [stats_size]
+	        [                            IN                             ]
+	[=CMD=] [nanoseconds] [connects] [disconnects] [hits] [misses] [dels]
+	        [     8     ] [   8    ] [     8     ] [ 8  ] [  8   ] [ 8  ]
 
-	注意：[stats_size]可能会变，但只会增长
-	注意：[stats_size]变更历史: [76]
-
-==================  ======  ===================
-名称                 类型    描述
-==================  ======  ===================
-config_thread_nr    uint32
-config_tcp_timeout  uint32  以毫秒为单位
-config_max_conn     uint32
-config_mem_limit    uint64  以字节为单位
-version             uint64
-
-nanoseconds         uint64  服务器启动至今的纳秒数
-connects            uint64  已接受的连接数
-disconnects         uint64  已断开的连接数
-hits                uint64  命中数
-misses              uint64  未命中数
-dels                uint64  删除请求数
-==================  ======  ===================
+===========  ===================
+名称          描述
+===========  ===================
+nanoseconds  服务器启动至今的纳秒数
+connects     已接受的连接数
+disconnects  已断开的连接数
+hits         命中数
+misses       未命中数
+dels         删除请求数
+===========  ===================
 
 
 键分发

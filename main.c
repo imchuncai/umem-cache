@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Copyright (C) 2024-2025, Shu De Zheng <imchuncai@gmail.com>. All Rights Reserved.
+// Copyright (C) 2024-2026, Shu De Zheng <imchuncai@gmail.com>. All Rights Reserved.
 
 #include <stdio.h>
 #include <signal.h>
@@ -37,8 +37,9 @@ int main(int argc, char *argv[])
 #endif
 
 	char *endptr;
-	int port = strtol(argv[1], &endptr, 10);
+	long port = strtol(argv[1], &endptr, 10);
 	must(argv[1][0] != '\0' && endptr[0] == '\0');
+	must(port > 0 && port < UINT16_MAX);
 
 	handle_signal();
 	must_meet_requirements();

@@ -93,7 +93,7 @@ void raft_conn_free(struct raft_conn *conn)
 	if (conn_borrowed_log(conn))
 		raft_conn_return_log(conn);
 	else if (conn->state > RAFT_CONN_STATE_AUTHORITY_DIVIDER)
-		list_del(&conn->authority);
+		hlist_del(&conn->authority);
 #ifdef CONFIG_KERNEL_TLS
 	else if (conn->state < RAFT_CONN_STATE_TLS_SERVER_DIVIDER)
 		tls_deinit(&conn->session);

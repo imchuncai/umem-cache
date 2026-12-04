@@ -24,16 +24,18 @@ enum server_state {
 	SERVER_STATE_FOLLOWER,
 } __attribute__((__packed__));
 
-#define MAX_EPOLL_EVENTS 512
+#define __MAX_EPOLL_EVENTS 4096
 
 /**
  * server -
  * @timer_ticks: +1 when received timer event
+ * 
+ * WARN: @events should be the last member, it is required by MAX_EVENTS
  */
 struct server {
-	int epfd;
-	uint32_t id;
+	uint64_t id;
 	uint64_t term;
+	int epfd;
 	int timerfd;
 	unsigned char timer_ticks;
 	enum server_state state;
@@ -54,16 +56,16 @@ struct server {
 			int32_t required_new_votes;
 		} candidate;
 		struct {
-			uint32_t voted_for;
-			uint32_t leader;
+			uint64_t voted_for;
+			uint64_t leader;
 		} follower;
 	};
 	struct log *log;
-	struct list_head authority;
+	struct hlist_head authority;
 	struct cluster *stale_cluster;
 	struct cluster *cluster;
-	struct epoll_event events[MAX_EPOLL_EVENTS];
-};
+	struct epoll_event events[__MAX_EPOLL_EVENTS];
+} __attribute__((aligned(CACHE_LINE_SIZE)));
 
 static void server_borrow_log(struct server *s, struct log *log)
 {
@@ -80,12 +82,12 @@ static void server_replace_log(struct server *s, struct log *new)
 	server_borrow_log(s, new);
 }
 
-static int listen_user(int epfd, in_port_t port)
+static int listen_user(int epfd, uint16_t port)
 {
 	return listen_port(port, epfd, ACCEPT_EVENT_U64);
 }
 
-static int listen_admin(int epfd, in_port_t port)
+static int listen_admin(int epfd, uint16_t port)
 {
 	return listen_port(port + 1, epfd, ACCEPT_ADMIN_EVENT_U64);
 }
@@ -124,7 +126,7 @@ static bool leader_log_commited(struct server *s)
 		       new_commited >= cl->require_new_votes;
 	}
 
-	return old_commited + threads_warmed_up() >= cl->require_old_votes + 1;
+	return old_commited + server_warmed_up() >= cl->require_old_votes + 1;
 }
 
 static void reset_timer(struct server *s)
@@ -147,20 +149,6 @@ static void reset_timer_hard(struct server *s)
 	 * reliably send the heartbeat messages required to keep fol-
 	 * lowers from starting elections;
 	 * 
-	 * RAFT: 6 Cluster membership changes
-	 * Specif-
-	 * ically, if a server receives a RequestVote RPC within
-	 * the minimum election timeout of hearing from a cur-
-	 * rent leader, it does not update its term or grant its vote.
-	 * This does not affect normal elections, where each server
-	 * waits at least a minimum election timeout before starting
-	 * an election.
-	 * 
-	 * Note: according to (RAFT: 6 Cluster Membership Change), I believe
-	 * that the raft implementation in (RAFT: Figure 16) must not have
-	 * implemented cluster membership changes, otherwise the time without a
-	 * leader would be at least twice the minimum election timeout.
-	 * 
 	 * Note: we don't have to persist log to stable storage, so we
 	 * definitely have some room to reduce the election_timeout.
 	 */
@@ -177,9 +165,9 @@ static void reset_timer_hard(struct server *s)
 	reset_timer(s);
 }
 
-static void set_timer(struct server *s, uint32_t id)
+static void set_timer(struct server *s)
 {
-	srand(id);
+	srand(s->id);
 	reset_timer_hard(s);
 }
 
@@ -239,10 +227,10 @@ static void server_increase_term(struct server *s, uint64_t term)
 
 static void must_server_init(struct server *s)
 {
+	s->term = 0;
+
 	s->epfd = epoll_create1(0);
 	must(s->epfd != -1);
-
-	s->term = 0;
 
 	// Note: the timer will be set after a log is received
 	s->timerfd = timerfd_create(CLOCK_BOOTTIME, 0);
@@ -257,15 +245,16 @@ static void must_server_init(struct server *s)
 	memset(log, 0, sizeof(struct log));
 	server_borrow_log(s, log);
 
-	list_head_init(&s->authority);
+	hlist_head_init(&s->authority);
 	s->stale_cluster = NULL;
 	s->cluster = NULL;
 }
 
 static bool leader_change_available(struct server *s)
 {
-	struct log *log;
-	log = log_malloc_change_available(s->cluster, s->log, s->term);
+	debug_printf("leader change available:\n");
+
+	struct log *log = log_malloc_change_available(s->cluster, s->log);
 	if (log) {
 		server_replace_log(s, log);
 		// Note: cluster is not changed.
@@ -305,13 +294,14 @@ static void convert_to_leader(struct server *s)
 	 * of the Log Matching Property.
 	 */
 	struct log *log = s->log;
+	log->index++;
+	log->term = s->term;
+
 	const struct machine *leader;
 	if (log->type & LOG_TYPE_UNSTABLE_MASK) {
-		log->index++;
-		log->term = s->term;
-		leader = log_machines_find_new(log, s->id);
+		leader = log_machines_search_new(log, s->id);
 	} else {
-		leader = log_machines_find_old(log, s->id);
+		leader = log_machines_search_old(log, s->id);
 	}
 	s->leader.replicate_entry_round = 0;
 	s->leader.entry_commited = true;
@@ -347,7 +337,7 @@ static void change_to_vote_out(
 	struct server *s, struct raft_conn *conn, bool grant, bool pre_vote)
 {
 	if (!pre_vote) {
-		debug_printf("term: %ld voted for: %d\n",
+		debug_printf("term: %lu voted for: %lu\n",
 			s->term, grant ? s->follower.voted_for : 0);
 	}
 
@@ -360,11 +350,37 @@ static void change_to_vote_out(
 	state_vote_out(conn);
 }
 
+/**
+ * RAFT: Figure 2: RequestVote RPC: Receiver implementation:
+ * 1. Reply false if term < currentTerm (§5.1)
+ * 2. If votedFor is null or candidateId, and candidate’s log is at
+ * least as up-to-date as receiver’s log, grant vote (§5.2, §5.4)
+ */
+static bool vote(struct server *s, uint64_t term, uint64_t candidate_id,
+			uint64_t log_index, uint64_t log_term)
+{
+	if (term < s->term)
+		return false;
+
+	if (!log_at_least_up_to_date(s->log, log_index, log_term))
+		return false;
+
+	if (s->state == SERVER_STATE_CANDIDATE)
+		return s->candidate.pre_vote;
+
+	assert(s->state == SERVER_STATE_FOLLOWER);
+	if (term > s->term)
+		return true;
+
+	return s->follower.voted_for == 0 ||
+	       s->follower.voted_for == candidate_id;
+}
+
 static void state_vote_in(struct server *s, struct raft_conn *conn)
 {
 	struct request_vote_req *req = &conn->request_vote_req;
 	bool pre_vote = req->pre_vote;
-	uint32_t candidate_id = le32toh(req->candidate_id);
+	uint64_t candidate_id = le64toh(req->candidate_id);
 	uint64_t term = le64toh(req->term);
 	uint64_t log_index = le64toh(req->log_index);
 	uint64_t log_term = le64toh(req->log_term);
@@ -384,29 +400,16 @@ static void state_vote_in(struct server *s, struct raft_conn *conn)
 	if (term > s->term)
 		server_increase_term(s, term);
 
-	/**
-	 * RAFT: Figure 2: RequestVote RPC: Receiver implementation:
-	 * 1. Reply false if term < currentTerm (§5.1)
-	 * 2. If votedFor is null or candidateId, and candidate’s log is at
-	 * least as up-to-date as receiver’s log, grant vote (§5.2, §5.4)
-	 */
-	if (term + pre_vote >= s->term && log_at_least_up_to_date(s->log, log_index, log_term)) {
-		if (pre_vote) {
-			bool grant = s->state == SERVER_STATE_FOLLOWER || s->candidate.pre_vote;
-			change_to_vote_out(s, conn, grant, true);
-			return;
-		}
+	bool grant = vote(s, term + pre_vote, candidate_id, log_index, log_term);
+	if (!pre_vote && grant) {
+		if (s->state == SERVER_STATE_CANDIDATE)
+			convert_to_follower(s);
 
-		if (s->state == SERVER_STATE_FOLLOWER && (s->follower.voted_for == 0 ||
-		     s->follower.voted_for == candidate_id)) {
-			assert(s->follower.leader == 0);
-			reset_timer(s);
-			s->follower.voted_for = candidate_id;
-			change_to_vote_out(s, conn, true, false);
-			return;
-		}
+		assert(s->follower.leader == 0);
+		reset_timer(s);
+		s->follower.voted_for = candidate_id;
 	}
-	change_to_vote_out(s, conn, false, pre_vote);
+	change_to_vote_out(s, conn, grant, pre_vote);
 }
 
 static void change_to_request_vote_in(struct raft_conn *conn)
@@ -430,7 +433,7 @@ static void change_to_request_vote_out(struct server *s, struct raft_conn *conn)
 	struct request_vote_req *req = &conn->request_vote_req;
 	req->cmd = RAFT_CMD_REQUEST_VOTE;
 	req->pre_vote = s->candidate.pre_vote;
-	req->candidate_id = htole32(s->id);
+	req->candidate_id = htole64(s->id);
 	req->term = htole64(s->term);
 	req->log_index = htole64(s->log->index);
 	req->log_term = htole64(s->log->term);
@@ -447,16 +450,11 @@ static void state_recv_entry_out(struct raft_conn *conn)
 		change_to_in_cmd(conn);
 }
 
-static bool server_warmed_up(struct server *s)
-{
-	return s->log->type != LOG_TYPE_GROW_TRANSFORM || threads_warmed_up();
-}
-
 static void change_to_recv_entry_out(struct server *s, struct raft_conn *conn)
 {
 	struct append_entry_res *res = &conn->append_entry_res;
 	res->term = htole64(s->term);
-	res->applied = server_warmed_up(s);
+	res->applied = s->log->type != LOG_TYPE_GROW_TRANSFORM || server_warmed_up();
 
 	raft_conn_set_io(conn, RAFT_CONN_STATE_RECV_ENTRY_OUT, sizeof(*res));
 	state_recv_entry_out(conn);
@@ -486,15 +484,15 @@ static void state_recv_log_in(struct server *s, struct raft_conn *conn)
 	struct append_log_req *req = &conn->append_log_req;
 	enum log_type type = req->type;
 	uint64_t term = le64toh(req->term);
-	uint32_t leader = le32toh(req->leader_id);
-	uint32_t follower = le32toh(req->follower_id);
+	uint64_t leader = le64toh(req->leader_id);
+	uint64_t follower = le64toh(req->follower_id);
 	uint64_t log_index = le64toh(req->log_index);
 	uint64_t log_term = le64toh(req->log_term);
 	uint64_t version = le64toh(req->version);
 	uint64_t next_machine_version = le64toh(req->next_machine_version);
-	uint32_t next_machine_id = le32toh(req->next_machine_id);
+	uint64_t next_machine_id = le64toh(req->next_machine_id);
 	uint32_t new_machine_nr = le32toh(req->new_machine_nr);
-	uint64_t distinct_machines_n = le64toh(req->distinct_machines_n);
+	uint32_t distinct_machines_n = le32toh(req->distinct_machines_n);
 
 	/**
 	 * RAFT: Figure 2: AppendEntries RPC
@@ -507,9 +505,6 @@ static void state_recv_log_in(struct server *s, struct raft_conn *conn)
 		return;
 	}
 
-	if (s->log->index == 0)
-		set_timer(s, follower);
-
 	if (term > s->term)
 		server_increase_term(s, term);
 	else if (s->state != SERVER_STATE_FOLLOWER)
@@ -518,7 +513,10 @@ static void state_recv_log_in(struct server *s, struct raft_conn *conn)
 	assert(s->state == SERVER_STATE_FOLLOWER);
 	s->id = follower;
 	s->follower.leader = leader;
-	reset_timer(s);
+	if (s->log->index == 0)
+		set_timer(s);
+	else
+		reset_timer(s);
 
 	log->index = log_index;
 	log->term = log_term;
@@ -570,7 +568,7 @@ static bool state_authority_in(struct server *s, struct raft_conn *conn) {
 	}
 	debug_printf("RAFT_CONN_STATE_AUTHORITY_IN: %lu\n", k);
 
-	// Note: don't check (n > 0), make it faster
+	// Note: don't check (conn->authority_pending_nr > 0), make it faster
 	conn->authority_pending_nr += k;
 	s->leader.replicate_entry = true;
 	return true;
@@ -604,27 +602,32 @@ static void conn_authority_approved(struct server *s, struct raft_conn *conn)
 	conn->authority_succeed_nr += conn->authority_processing_nr;
 	conn->authority_processing_nr = 0;
 
-	if (conn->state == RAFT_CONN_STATE_AUTHORITY_PENDING && conn->authority_succeed_nr > 0)
+	/**
+	 * Note: we don't have to worry about the new authority_succeed_nr can't
+	 * be sent when (conn->state == RAFT_CONN_STATE_AUTHORITY_OUT), because
+	 * we have heartbeat to keep things moving on.
+	 */
+	if (conn->authority_succeed_nr > 0 && conn->state == RAFT_CONN_STATE_AUTHORITY_PENDING)
 		change_to_authority_out(s, conn);
 }
 
 static void server_authority_approved(struct server *s)
 {
 	struct raft_conn *curr, *temp;
-	list_for_each_entry_safe(curr, temp, &s->authority, authority)
+	hlist_for_each_entry_safe(curr, temp, &s->authority, authority)
 		conn_authority_approved(s, curr);
 }
 
 static void server_authority_process(struct server *s)
 {
 	struct raft_conn *curr;
-	list_for_each_entry(curr, &s->authority, authority) {
+	hlist_for_each_entry(curr, &s->authority, authority) {
 		curr->authority_processing_nr += curr->authority_pending_nr;
 		curr->authority_pending_nr = 0;
 	}
 }
 
-static bool member_commited_log(struct server *s, struct member *m)
+static bool member_commited_entry(struct server *s, struct member *m)
 {
 	if (m->match_index == m->next_index - 1)
 		return true;
@@ -651,7 +654,7 @@ static bool member_commited_log(struct server *s, struct member *m)
 		return true;
 
 	case LOG_TYPE_GROW_TRANSFORM:
-		new = log_malloc_grow_complete(log, s->term);
+		new = log_malloc_grow_complete(log);
 		break;
 
 	default:
@@ -670,7 +673,6 @@ static bool member_commited_log(struct server *s, struct member *m)
 		}
 	#endif
 
-		assert(s->term == log->term);
 		new = log_malloc_stable(log);
 		break;
 	}
@@ -731,15 +733,15 @@ static void change_to_append_log_out(struct server *s, struct member *member)
 	req->type = log->type;
 	req->machines_size = htole64(machines_size);
 	req->term = htole64(s->term);
-	req->leader_id = htole32(s->id);
-	req->follower_id = htole32(member->id);
+	req->leader_id = htole64(s->id);
+	req->follower_id = htole64(member->id);
 	req->log_index = htole64(log->index);
 	req->log_term = htole64(log->term);
 	req->version = htole64(log->version);
 	req->next_machine_version = htole64(log->next_machine_version);
-	req->next_machine_id = htole32(log->next_machine_id);
+	req->next_machine_id = htole64(log->next_machine_id);
 	req->new_machine_nr = htole32(log->new_n);
-	req->distinct_machines_n = htole64(log->distinct_machines_n);
+	req->distinct_machines_n = htole32(log->distinct_machines_n);
 
 	uint64_t size = sizeof(*req) + machines_size;
 	raft_conn_borrow_log(conn, log, RAFT_CONN_STATE_APPEND_LOG_OUT, size);
@@ -821,8 +823,8 @@ static void state_request_vote_in(struct server *s, struct raft_conn *conn)
 		return;
 	}
 
+	struct member *m = container_of(conn, struct member, conn);
 	if (s->state == SERVER_STATE_LEADER) {
-		struct member *m = container_of(conn, struct member, conn);
 		change_to_append_entry_out(s, m);
 		return;
 	}
@@ -838,7 +840,6 @@ static void state_request_vote_in(struct server *s, struct raft_conn *conn)
 	if (!vote_granted)
 		return;
 
-	struct member *m = container_of(conn, struct member, conn);
 	s->candidate.required_old_votes -= MEMBER_IN_OLD(m->type);
 	s->candidate.required_new_votes -= MEMBER_IN_NEW(m->type);
 
@@ -851,7 +852,7 @@ static void state_request_vote_in(struct server *s, struct raft_conn *conn)
 		if (pre_vote) {
 			s->term++;
 			s->candidate.pre_vote = false;
-			for (uint64_t i = 0; i < s->cluster->members_n; i++) {
+			for (uint32_t i = 0; i < s->cluster->members_n; i++) {
 				struct raft_conn *conn;
 				conn = &s->cluster->members[i].conn;
 				if (conn->state == RAFT_CONN_STATE_READY_FOR_USE)
@@ -888,10 +889,12 @@ static void state_append_entry_in(struct server *s, struct raft_conn *conn)
 	struct member *m = container_of(conn, struct member, conn);
 	m->append_entry_round++;
 	m->responded_heartbeat = true;
-	if (state == RAFT_CONN_STATE_APPEND_LOG_IN)
+	if (state == RAFT_CONN_STATE_APPEND_LOG_IN) {
+		/* Note: prevent send log again on not applied */
 		m->next_index++;
+	}
 
-	if (applied && !member_commited_log(s, m)) {
+	if (applied && !member_commited_entry(s, m)) {
 		convert_to_follower(s);
 	} else if (m->append_entry_round > s->leader.replicate_entry_round) {
 		s->leader.commit_entry_required_old_votes -= MEMBER_IN_OLD(m->type);
@@ -932,23 +935,26 @@ static void state_init_cluster_in(struct server *s, struct raft_conn *conn)
 	if (!raft_conn_full_read(conn, true, (unsigned char *)log->machines + readed))
 		return;
 
-	if (s->log->index == 0 && log_complete_init(log)) {
-		assert(s->cluster == NULL);
-		s->cluster = cluster_malloc(log, 1);
-		must(s->cluster);
+	if (s->log->index == 0) {
+		uint64_t id = log_complete_init(log);
+		if (id > 0) {
+			assert(s->cluster == NULL);
+			s->cluster = cluster_malloc(log, id);
+			must(s->cluster);
 
-		s->id = 1;
-		s->term = 1;
-		assert(s->term == log->term);
-		set_timer(s, 1);
+			s->id = id;
+			s->term = 1;
+			assert(s->term == log->term);
+			set_timer(s);
 
-		s->state = SERVER_STATE_LEADER;
-		s->leader.replicate_entry_round = 0;
-		s->leader.entry_commited = true;
-		s->leader.replicate_entry = true;
-		s->leader.available = true;
+			s->state = SERVER_STATE_LEADER;
+			s->leader.replicate_entry_round = 0;
+			s->leader.entry_commited = true;
+			s->leader.replicate_entry = true;
+			s->leader.available = true;
 
-		server_replace_log(s, log);
+			server_replace_log(s, log);
+		}
 	}
 	change_to_init_cluster_out(conn);
 }
@@ -987,7 +993,7 @@ static void state_change_cluster_in(struct server *s, struct raft_conn *conn)
 	if (s->state == SERVER_STATE_LEADER &&
 	    s->log->type == LOG_TYPE_OLD &&
 	    s->log->old_n == log->old_n &&
-	    log_complete_change(log, s->log, s->term)) {
+	    log_complete_change(log, s->log)) {
 		leader_replace_log(s, log);
 
 	#ifdef TEST_VOTE_WITH_CHANGE_LOG
@@ -1028,7 +1034,7 @@ static void state_leader_out(struct raft_conn *conn)
 
 static void change_to_leader_out(struct server *s, struct raft_conn *conn)
 {
-	uint32_t leader = 0;
+	uint64_t leader = 0;
 	switch (s->state) {
 	case SERVER_STATE_LEADER:
 		leader = s->id;
@@ -1045,7 +1051,7 @@ static void change_to_leader_out(struct server *s, struct raft_conn *conn)
 		// Note: when the cluster is changing and the leader is not in
 		// the new-config, there is a possibility that the leader can
 		// not be found
-		const struct machine *m = log_machines_find(s->log, leader);
+		const struct machine *m = log_machines_search(s->log, leader);
 		if (m) {
 			res->sin6_addr = m->sin6_addr;
 			res->sin6_port = m->sin6_port;
@@ -1111,14 +1117,35 @@ static void state_connect_in(struct server *s, struct raft_conn *conn)
 	}
 }
 
+static void state_config_out(struct raft_conn *conn)
+{
+	if (raft_conn_full_write_buffer(conn, true, sizeof(struct config_res)))
+		change_to_in_cmd(conn);
+}
+
+static void change_to_config_out(struct server *s, struct raft_conn *conn)
+{
+	struct config_res *res = &conn->config_res;
+	res->version = htole64(CONFIG_VERSION);
+	res->mem_limit = htole64(CONFIG_MEM_LIMIT);
+	res->thread_nr = htole32(CONFIG_THREAD_NR);
+	res->tcp_timeout = htole32(CONFIG_TCP_TIMEOUT);
+	res->max_conn = htole32(CONFIG_MAX_CONN);
+	res->raft = true;
+	res->joined_cluster = s->id > 0;
+	res->admin = conn->admin;
+	raft_conn_set_io(conn, RAFT_CONN_CONFIG_OUT, sizeof(*res));
+	state_config_out(conn);
+}
+
 static void state_in_cmd(struct server *s, struct raft_conn *conn)
 {
 	uint64_t readed = RAFT_CONN_BUFFER_SIZE - conn->unio;
 	if (!raft_conn_read(conn, true, conn->buffer + readed))
 		return;
 
-	enum raft_cmd cmd = conn->buffer[0];
-	if (!conn->admin && cmd > RAFT_CMD_ADMIN_DIVIDER) {
+	enum service_cmd cmd = conn->buffer[0];
+	if (cmd > RAFT_CMD_ADMIN_DIVIDER && !conn->admin) {
 		raft_conn_free(conn);
 		return;
 	}
@@ -1131,6 +1158,11 @@ static void state_in_cmd(struct server *s, struct raft_conn *conn)
 		if (readed == sizeof(struct connect_req))
 			state_connect_in(s, conn);
 
+		break;
+	case RAFT_CMD_CONFIG:
+		debug_printf("RAFT_CMD_CONFIG:\n");
+		assert(readed == 1);
+		change_to_config_out(s, conn);
 		break;
 	case RAFT_CMD_LEADER:
 		assert(readed == 1);
@@ -1145,7 +1177,7 @@ static void state_in_cmd(struct server *s, struct raft_conn *conn)
 	case RAFT_CMD_AUTHORITY:
 		assert(readed == 1);
 		debug_printf("RAFT_CMD_AUTHORITY:\n");
-		list_add(&s->authority, &conn->authority);
+		hlist_add(&s->authority, &conn->authority);
 		conn->authority_pending_nr = 0;
 		conn->authority_processing_nr = 0;
 		conn->authority_succeed_nr = 0;
@@ -1277,8 +1309,8 @@ static void member_connect(struct server *s, struct member *m)
 	assert(conn->state == RAFT_CONN_STATE_NOT_CONNECTED);
 
 	char str[INET6_ADDRSTRLEN] __attribute__((unused));
-	debug_printf("try connect: id: %d addr: %s port: %d\n", m->id,
-		member_string_address(m, str), __builtin_bswap16(m->sin6_port));
+	debug_printf("try connect: id: %lu addr: %s port: %d\n", m->id,
+		string_address(m->sin6_addr, str), ntohs(m->sin6_port));
 
 	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
 	if (fd == -1)
@@ -1389,7 +1421,7 @@ static void convert_to_candidate(struct server *s)
 	reset_timer_hard(s);
 	debug_printf("convert to candidate: %ld\n", s->term);
 
-	for (uint64_t i = 0; i < cl->members_n; i++) {
+	for (uint32_t i = 0; i < cl->members_n; i++) {
 		struct member *m = cl->members + i;
 		if (m->conn.state == RAFT_CONN_STATE_READY_FOR_USE)
 			change_to_request_vote_out(s, &m->conn);
@@ -1416,7 +1448,7 @@ static bool leader_timer_ticked(struct server *s)
 	struct cluster *cl = s->cluster;
 	uint32_t old_available = 0;
 	uint32_t new_available = 0;
-	for (uint64_t i = 0; i < cl->members_n; i++) {
+	for (uint32_t i = 0; i < cl->members_n; i++) {
 		struct member *m = cl->members + i;
 		if (m->responded_heartbeat == m->available) {
 			m->unstable_round = 0;
@@ -1447,9 +1479,8 @@ static bool leader_timer_ticked(struct server *s)
 		return false;
 	}
 
-	if ((s->log->type & LOG_TYPE_UNSTABLE_MASK) == 0 && available_changed) {
+	if (available_changed && (s->log->type & LOG_TYPE_UNSTABLE_MASK) == 0) {
 		s->leader.available = true;
-		debug_printf("leader change available:\n");
 		return leader_change_available(s);
 	}
 
@@ -1505,6 +1536,9 @@ static void process(struct server *s, struct raft_conn *conn)
 #endif
 	case RAFT_CONN_STATE_IN_CMD:
 		state_in_cmd(s, conn);
+		break;
+	case RAFT_CONN_CONFIG_OUT:
+		state_config_out(conn);
 		break;
 	case RAFT_CONN_STATE_REQUEST_VOTE_OUT:
 		state_request_vote_out(conn);
@@ -1566,13 +1600,18 @@ static void process(struct server *s, struct raft_conn *conn)
 	}
 }
 
+#define MAX_EVENTS ((sizeof(struct server) - offsetof(struct server, events)) / \
+			sizeof(struct epoll_event))
+
+static_assert(MAX_EVENTS >= __MAX_EPOLL_EVENTS);
+
 static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 {
 	while (true) {
 		struct epoll_event *events = s->events;
 		int n;
 		if (fd != -1 && admin_fd != -1) {
-			n = epoll_wait(s->epfd, events, MAX_EPOLL_EVENTS, -1);
+			n = epoll_wait(s->epfd, events, MAX_EVENTS, -1);
 		} else {
 			sleep(3);
 			if (fd == -1)
@@ -1582,7 +1621,7 @@ static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 				admin_fd = listen_admin(s->epfd, port);
 
 			/* in case listen failed, don't wait epoll */
-			n = epoll_wait(s->epfd, events, MAX_EPOLL_EVENTS, 0);
+			n = epoll_wait(s->epfd, events, MAX_EVENTS, 0);
 		}
 
 		for (int i = 0; i < n; i++) {
@@ -1636,7 +1675,7 @@ static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 			replicate_entry(s);
 		} else {
 			struct raft_conn *curr, *temp;
-			list_for_each_entry_safe(curr, temp, &s->authority, authority)
+			hlist_for_each_entry_safe(curr, temp, &s->authority, authority)
 				raft_conn_free(curr);
 		}
 
@@ -1650,7 +1689,7 @@ static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 
 static struct server __s;
 
-void must_service_run(int port)
+void must_service_run(uint16_t port)
 {
 	must(threads_run());
 	must_server_init(&__s);
