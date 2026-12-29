@@ -1,230 +1,207 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2024-2026, Shu De Zheng <imchuncai@gmail.com>. All Rights Reserved.
 
-#include <string.h>
 #include "kv_cache.h"
-#include "conn.h"
+#include "kv.h"
+#include "debug.h"
 
-struct slab_obj {
-	uint64_t read_only;
-	struct slab_obj_offset next_free;
-	unsigned char __not_used[];
+#define SIZE_TO_IDX_IDX(size)	(((size) + 7 - SLAB_OBJ_SIZE_MIN) >> 3)
+#define KV_CACHE_IDX_LEN	(SIZE_TO_IDX_IDX(SLAB_OBJ_SIZE_MAX) + 1)
+static const unsigned char kv_cache_idx[KV_CACHE_IDX_LEN] = {
+	  0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,
+	 14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,
+	 28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,  41,
+	 42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,
+	 56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,
+	 70,  71,  72,  73,  74,  75,  76,  77,  78,  79,  80,  81,  82,  83,
+	 84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  94,  95,  96,  97,
+	 97,  98,  99, 100, 100, 101, 102, 103, 103, 104, 105, 105, 106, 107,
+	107, 108, 108, 109, 110, 110, 111, 111, 112, 112, 113, 113, 114, 114,
+	115, 115, 116, 116, 117, 117, 118, 118, 119, 119, 120, 120, 120, 121,
+	121, 122, 122, 122, 123, 123, 124, 124, 124, 125, 125, 125, 126, 126,
+	126, 127, 127, 127, 128, 128, 128, 129, 129, 129, 129, 130, 130, 130,
+	131, 131, 131, 131, 132, 132, 132, 132, 133, 133, 133, 133, 134, 134,
+	134, 134, 135, 135, 135, 135, 136, 136, 136, 136, 136, 137, 137, 137,
+	137, 138, 138, 138, 138, 138, 139, 139, 139, 139, 139, 139, 140, 140,
+	140, 140, 140, 141, 141, 141, 141, 141, 141, 142, 142, 142, 142, 142,
+	142, 143, 143, 143, 143, 143, 143, 143, 144, 144, 144, 144, 144, 144,
+	145, 145, 145, 145, 145, 145, 145, 145, 146, 146, 146, 146, 146, 146,
+	146, 146, 147, 147, 147, 147, 147, 147, 147, 147, 148, 148, 148, 148,
+	148, 148, 148, 148, 148, 149, 149, 149, 149, 149, 149, 149, 149, 149,
+	150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 151, 151, 151, 151,
+	151, 151, 151, 151, 151, 151, 151, 152, 152, 152, 152, 152, 152, 152,
+	152, 152, 152, 152, 152, 153, 153, 153, 153, 153, 153, 153, 153, 153,
+	153, 153, 153, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
+	154, 154, 154, 155, 155, 155, 155, 155, 155, 155, 155, 155, 155, 155,
+	155, 155, 155, 155, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156,
+	156, 156, 156, 156, 156, 156, 157, 157, 157, 157, 157, 157, 157, 157,
+	157, 157, 157, 157, 157, 157, 157, 157, 157, 157, 158, 158, 158, 158,
+	158, 158, 158, 158, 158, 158, 158, 158, 158, 158, 158, 158, 158, 158,
+	158, 159, 159, 159, 159, 159, 159, 159, 159, 159, 159, 159, 159, 159,
+	159, 159, 159, 159, 159, 159, 159, 159, 159, 160, 160, 160, 160, 160,
+	160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160,
+	160, 160, 160, 160, 160, 161, 161, 161, 161, 161, 161, 161, 161, 161,
+	161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161,
+	161, 161, 161
 };
 
-#define slab_obj_for_each(cache, slab, curr, temp)				\
-for(temp = (void *)((char *)(slab) + (cache)->slab_objects * (cache)->obj_size),\
-	curr = (slab); curr < temp; curr = (void *)((char *)curr + (cache)->obj_size))
-
-static void free_obj_init(struct slab_obj *obj, struct slab_obj_offset next)
+static void kv_cache_init(struct kv_cache *cache, uint16_t obj_size)
 {
-	obj->read_only = 0;
-	obj->next_free = next;
-}
-
-static bool is_free_obj(void *obj)
-{
-	struct slab_obj *__obj = obj;
-	return __obj->read_only == 0;
-}
-
-/**
- * kv_cache_init - Initialize @cache
- * @obj_size: minimum size of object that @cache allocates
- */
-void kv_cache_init(struct kv_cache *cache, uint16_t obj_size)
-{
-	obj_size = ALIGN(obj_size, SLAB_OBJ_ALIGN);
+	assert(obj_size == ALIGN(obj_size, 8));
 	assert(obj_size <= SLAB_OBJ_SIZE_MAX);
 
-	cache->slab_page = 1 << slab_calculate_order(obj_size);
-	uint16_t slab_size = cache->slab_page << PAGE_SHIFT;
+	cache->slab_order = slab_calculate_order(obj_size);
+	int slab_size = PAGE_SIZE << cache->slab_order;
 	cache->slab_objects = slab_size / obj_size;
-	/* Note: bigger object may have a better order,
-	but perform worse in benchmark test */
-	// cache->obj_size = obj_size;
-	cache->obj_size = ALIGN_DOWN(slab_size / cache->slab_objects, 8);
 	cache->free_objects = 0;
-	cache->next_free_soo.x = 0;
+	cache->obj_size = ALIGN_DOWN(slab_size / cache->slab_objects, 8);
+	hlist_head_init(&cache->free_obj_list);
 }
 
-/**
- * add_slab - Add one more slab to @cache
- * @m: where the memory allocated from
- * 
- * @return: true on success, false on failure
- * 
- * Note: caller should make sure @cache don't have free objects
- */
-static bool add_slab(struct kv_cache *cache, struct memory *m)
+#ifdef DEBUG
+void kv_cache_idx_generate_print()
 {
-	assert(cache->free_objects == 0);
-	void *slab = memory_malloc(m, cache->slab_page);
-	if (slab) {
-		struct slab_obj *curr, *temp;
-		slab_obj_for_each(cache, slab, curr, temp) {
-			free_obj_init(curr, cache->next_free_soo);
-			cache->next_free_soo = soo_make(slab, curr);
+	struct kv_cache cache;
+	kv_cache_init(&cache, SLAB_OBJ_SIZE_MIN);
+	int i = 0;
+	printf("{\n\t  0");
+	unsigned int size;
+	for (size = SLAB_OBJ_SIZE_MIN + 8; size <= SLAB_OBJ_SIZE_MAX; size += 8) {
+		if (cache.obj_size < size) {
+			struct kv_cache temp;
+			kv_cache_init(&temp, size);
+			i++;
+			cache = temp;
 		}
-		cache->free_objects = cache->slab_objects;
-	}
-	return slab;
-}
 
-static struct slab_obj_offset __pop_free_soo(struct kv_cache *cache)
+		if (SIZE_TO_IDX_IDX(size) % 14 == 0)
+			printf(",\n\t%3d", i);
+		else
+			printf(", %3d", i);
+	}
+	printf("\n}\n\n");
+}
+#endif
+
+void kv_cache_list_init(struct kv_cache kv_cache_list[KV_CACHE_LEN])
 {
-	assert(cache->next_free_soo.x != 0);
-	struct slab_obj_offset soo = cache->next_free_soo;
-	struct slab_obj *obj = SOO_OBJ(soo);
-	cache->next_free_soo = obj->next_free;
-	return soo;
+	assert(KV_CACHE_LEN == kv_cache_idx[KV_CACHE_IDX_LEN - 1] + 1);
+
+	kv_cache_init(&kv_cache_list[0], SLAB_OBJ_SIZE_MIN);
+	for (unsigned int i = 1; i < KV_CACHE_IDX_LEN; i++) {
+		if (kv_cache_idx[i] != kv_cache_idx[i - 1]) {
+			uint16_t size = SLAB_OBJ_SIZE_MIN + 8 * i;
+			kv_cache_init(&kv_cache_list[kv_cache_idx[i]], size);
+		}
+	}
+	assert(kv_cache_list[KV_CACHE_LEN - 1].obj_size == SLAB_OBJ_SIZE_MAX);
 }
 
 /**
- * mem_cache_malloc - Allocate an object from @cache
- * 
- * @return: the allocated object on success, or 0 on failure
+ * kv_cache_get - Get the kv_cache that manages memory for objects of @size bytes
  */
-static struct slab_obj_offset kv_cache_malloc(
-				struct kv_cache *cache, struct memory *m)
+struct kv_cache *kv_cache_get(
+		struct kv_cache kv_cache_list[KV_CACHE_LEN], uint16_t size)
 {
-	if (cache->free_objects == 0 && !add_slab(cache, m))
-		return (struct slab_obj_offset) { 0 };
+	struct kv_cache *cache;
+	cache = &kv_cache_list[kv_cache_idx[SIZE_TO_IDX_IDX(size)]];
+	assert(cache->obj_size >= size);
+	assert(cache == kv_cache_list || (cache - 1)->obj_size < size);
+	return cache;
+}
+
+static void *__kv_cache_malloc(struct kv_cache *cache)
+{
+	struct hlist_node *node = cache->free_obj_list.first;
+	hlist_del(node);
+	return container_of(node, struct kv_free, node);
+}
+
+void *kv_cache_malloc(struct kv_cache *cache)
+{
+	assert(cache->free_objects > 0);
 
 	cache->free_objects--;
-	return __pop_free_soo(cache);
+	return __kv_cache_malloc(cache);
 }
 
-static void migrate(void *obj_from, struct slab_obj_offset soo_to, uint16_t size)
+static void __kv_cache_reclaim_slab(struct kv_cache *cache, void *slab)
 {
-	void *obj_to = SOO_OBJ(soo_to);
-	memcpy(obj_to, obj_from, size);
-
-	if ((void *)(*(unsigned long *)obj_from & ~7) != obj_from) {
-		struct concat_val *val = obj_to;
-		assert(SOO_OBJ(*(val->soo_ptr)) == obj_from);
-		*(val->soo_ptr) = soo_to;
-		return;
+	for (int i = 0; i < cache->slab_objects; i++) {
+		struct kv_free *obj = (void *)((char *)slab + i * cache->obj_size);
+		if (obj->ptr == cache)
+			hlist_del(&obj->node);
 	}
 
-	struct kv *to = obj_to;
-	to->soo = soo_to;
-	if (to->enabled) {
-		list_fix(&to->lru);
-		hlist_node_fix(&to->hash_node);
-	}
-
-	if (!hlist_empty(&to->borrower_list)) {
-		struct hlist_node *first = to->borrower_list.first;
-		first->prev_next = &to->borrower_list.first;
-
-		struct conn *curr;
-		hlist_for_each_entry(curr, &to->borrower_list, kv_borrower)
-			curr->kv = to;
-	}
-}
-
-static void __clear_slab(struct kv_cache *cache, void *slab)
-{
-	struct slab_obj *curr, *temp;
-	slab_obj_for_each(cache, slab, curr, temp) {
-		if (!is_free_obj(curr)) {
-			struct slab_obj_offset soo = __pop_free_soo(cache);
-			while (soo_slab(soo) == slab)
-				soo = __pop_free_soo(cache);
-			migrate(curr, soo, cache->obj_size);
+	for (int i = 0; i < cache->slab_objects; i++) {
+		struct kv_any *obj = (void *)((char *)slab + i * cache->obj_size);
+		if (obj->ptr != cache) {
+			void *new = __kv_cache_malloc(cache);
+			if ((uintptr_t)obj->ptr < (uintptr_t)cache)
+				kv_replace_cache_head(obj, new, cache->obj_size);
+			else
+				kv_replace_body(obj, new, cache->obj_size);
 		}
 	}
 }
 
-static struct slab_obj_offset free_soo_next(struct slab_obj_offset soo)
+static void *kv_cache_slab(struct kv_cache *cache, void *ptr)
 {
-	assert(is_free_obj(SOO_OBJ(soo)));
-	struct slab_obj *obj = SOO_OBJ(soo);
-	return obj->next_free;
-}
-
-static void free_soo_set_next(struct slab_obj_offset soo,
-			      struct slab_obj_offset next)
-{
-	struct slab_obj *obj = SOO_OBJ(soo);
-	assert(is_free_obj(obj));
-	obj->next_free = next;
-}
-
-static void __clean_free_list(struct kv_cache *cache, void *rm_slab)
-{
-	while (soo_slab(cache->next_free_soo) == rm_slab)
-		__pop_free_soo(cache);
-
-	struct slab_obj_offset soo = cache->next_free_soo;
-	while (soo.x != 0) {
-		struct slab_obj_offset next = free_soo_next(soo);
-		while (next.x != 0 && soo_slab(next) == rm_slab)
-			next = free_soo_next(next);
-
-		free_soo_set_next(soo, next);
-		soo = next;
-	}
+	int shift = PAGE_SHIFT + cache->slab_order;
+	return (void *)((uint64_t)ptr >> shift << shift);
 }
 
 /**
  * reclaim_slab - Reclaim one slab from @cache
  */
-static void reclaim_slab(struct kv_cache *cache, struct memory *m)
+static void *kv_cache_reclaim(struct kv_cache *cache)
 {
-	void *rm_slab = soo_slab(__pop_free_soo(cache));
-	__clear_slab(cache, rm_slab);
-	__clean_free_list(cache, rm_slab);
-
-	memory_free(m, rm_slab, cache->slab_page);
 	assert(cache->free_objects == (cache->slab_objects << 1));
+
+	void *slab = kv_cache_slab(cache, cache->free_obj_list.first);
+	__kv_cache_reclaim_slab(cache, slab);
 	cache->free_objects = cache->slab_objects;
+	return slab;
 }
 
-/**
- * kv_cache_malloc_kv - Allocate a (struct kv) from @cache
- * 
- * @return: the allocated kv, or NULL on failure
- */
-struct kv *kv_cache_malloc_kv(struct kv_cache *cache, struct memory *m)
+static void __add_free_obj(struct kv_cache *cache, struct kv_free *obj)
 {
-	struct slab_obj_offset soo = kv_cache_malloc(cache, m);
-	if (soo.x == 0)
-		return NULL;
-
-	struct kv *kv = SOO_OBJ(soo);
-	kv->soo = soo;
-	return kv;
+	obj->ptr = cache;
+	hlist_add(&cache->free_obj_list, &obj->node);
 }
 
-/**
- * kv_cache_malloc_concat_val - Allocate a (struct concat_val) from @cache and
- * reference it to @soo_ptr
- * 
- * @return: true on success, false on failure
- */
-bool kv_cache_malloc_concat_val(
-struct kv_cache *cache, struct memory *m, struct slab_obj_offset *soo_ptr)
+void *kv_cache_free(struct kv_cache *cache, void *obj)
 {
-	struct slab_obj_offset soo = kv_cache_malloc(cache, m);
-	if (soo.x == 0)
-		return false;
-
-	struct concat_val *concat_val = SOO_OBJ(soo);
-	concat_val->soo_ptr = soo_ptr;
-	*soo_ptr = soo;
-	return true;
-}
-
-/**
- * kv_cache_free - Deallocates the space related to @soo
- */
-void kv_cache_free(
-	struct kv_cache *cache, struct slab_obj_offset soo, struct memory *m)
-{
-	free_obj_init(SOO_OBJ(soo), cache->next_free_soo);
-	cache->next_free_soo = soo;
 	cache->free_objects++;
-	if (cache->free_objects >= (cache->slab_objects << 1))
-		reclaim_slab(cache, m);
+	__add_free_obj(cache, obj);
+	if (cache->free_objects == (cache->slab_objects << 1))
+		return kv_cache_reclaim(cache);
+	else
+		return NULL;
+}
+
+static void __kv_cache_add_slab(struct kv_cache *cache, void *slab)
+{
+	assert(kv_cache_slab(cache, slab) == slab);
+
+	for (int i = 0; i < cache->slab_objects; i++) {
+		void *obj = (char *)slab + i * cache->obj_size;
+		__add_free_obj(cache, obj);
+	}
+}
+
+void kv_cache_add_slab(struct kv_cache *cache, void *slab)
+{
+	assert(cache->free_objects == 0);
+
+	cache->free_objects = cache->slab_objects;
+	__kv_cache_add_slab(cache, slab);
+}
+
+void kv_cache_replace_slab(struct kv_cache *cache, void *old, void *new)
+{
+	assert(kv_cache_slab(cache, old) == old);
+
+	__kv_cache_add_slab(cache, new);
+	__kv_cache_reclaim_slab(cache, old);
 }

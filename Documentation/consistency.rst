@@ -86,7 +86,7 @@ at the time the database update is complete.
 
 Placing step 4 at the end of the transaction is best practice because if the
 key is already cached, all Get requests before this step will hit instead of
-waiting in th queue. 
+waiting in th queue.
 
 ::
 

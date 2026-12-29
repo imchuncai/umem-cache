@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include "machine.h"
+#include "bits.h"
 
 const char *string_address(struct in6_addr sin6_addr, char str[INET6_ADDRSTRLEN])
 {
@@ -27,15 +28,10 @@ uint64_t machine_stability(const struct machine *m)
 	return le64toh(m->stability);
 }
 
-static bool is_power_of_2(uint32_t i)
-{
-	return (i & (i - 1)) == 0;
-}
-
 bool machines_size_valid(uint64_t size)
 {
 	return size >= MACHINES_SIZE_MIN && size <= MACHINES_SIZE_MAX &&
-		size % MACHINE_SIZE == 0 && is_power_of_2(size / MACHINE_SIZE);
+		size % MACHINE_SIZE == 0 && POWER_OF_2(size / MACHINE_SIZE);
 }
 
 static bool stability_to_available(uint64_t stability)

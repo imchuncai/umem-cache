@@ -22,12 +22,13 @@
 /* only limit connections for threads */
 /* Note: user may use system's open fd limitation for further protection */
 #ifndef CONFIG_MAX_CONN
-#define CONFIG_MAX_CONN 512
+#define CONFIG_MAX_CONN 512ULL
 #endif
 
 /* maximum available memory space for kv (in bytes) */
+/* Note: it's best to align with a power of 2 */
 #ifndef CONFIG_MEM_LIMIT
-#define CONFIG_MEM_LIMIT (100 << 20)
+#define CONFIG_MEM_LIMIT (100ULL << 20)
 #endif
 
 /* tcp read or write timeout in milliseconds (inaccurate, at least) */
@@ -39,19 +40,20 @@
 /***************************** CONFIGURABLE END *******************************/
 
 #ifndef CONFIG_VERSION
-#define CONFIG_VERSION 0
+#define CONFIG_VERSION 0ULL
+#endif
+
+#ifndef LISTEN_BACKLOG
+#define LISTEN_BACKLOG 1024
 #endif
 
 /* (in bytes) */
 #define CONFIG_KEY_SIZE_MAX	UINT8_MAX
-#define CACHE_LINE_SIZE		128
 
-#define PAGE_SHIFT	12
-#define PAGE_MASK	((1 << PAGE_SHIFT) - 1)
-
-static_assert(CONFIG_THREAD_NR > 0 && CONFIG_THREAD_NR <= INT32_MAX);
-static_assert(CONFIG_MAX_CONN > 0 && CONFIG_MAX_CONN <= INT32_MAX);
-static_assert(CONFIG_MEM_LIMIT > 0 && CONFIG_MEM_LIMIT <= INT64_MAX);
+static_assert(CONFIG_THREAD_NR > 0 && CONFIG_THREAD_NR < INT32_MAX);
 static_assert(CONFIG_TCP_TIMEOUT > 0 && CONFIG_TCP_TIMEOUT <= UINT32_MAX);
+
+#define THREAD_MAX_MEM	(CONFIG_MEM_LIMIT / CONFIG_THREAD_NR)
+#define THREAD_MAX_CONN	(CONFIG_MAX_CONN  / CONFIG_THREAD_NR)
 
 #endif

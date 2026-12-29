@@ -98,6 +98,7 @@ struct config_res {
 	bool raft;
 	bool joined_cluster;
 	bool admin;
+	bool warmed_up;
 } __attribute__((aligned(8)));
 
 struct authority_approval {

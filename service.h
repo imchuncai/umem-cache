@@ -4,18 +4,8 @@
 #ifndef __UMEM_CACHE_SERVICE_H
 #define __UMEM_CACHE_SERVICE_H
 
-#include <stdlib.h>
-#include <stdint.h>
+#include "thread.h"
 
 void must_service_run(uint16_t port);
-
-/**
- * must - Check x and abort() on false
- */
-static inline void must(bool x)
-{
-	if (!x)
-		abort();
-}
 
 #endif

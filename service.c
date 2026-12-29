@@ -4,25 +4,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include "service.h"
-#include "thread.h"
 #include "socket.h"
 #include "epoll.h"
 #include "tls.h"
 #include "service_proto.h"
-
-static struct config_res config;
-
-static void config_init()
-{
-	config.version = htole64(CONFIG_VERSION);
-	config.mem_limit = htole64(CONFIG_MEM_LIMIT);
-	config.thread_nr = htole32(CONFIG_THREAD_NR);
-	config.tcp_timeout = htole32(CONFIG_TCP_TIMEOUT);
-	config.max_conn = htole32(CONFIG_MAX_CONN);
-	config.raft = false;
-	config.joined_cluster = false;
-	config.admin = false;
-}
 
 enum server_conn_state {
 	SERVER_CONN_STATE_IN_CMD		= (0 << 3) + EPOLLIN,
@@ -131,6 +116,17 @@ static void change_to_in_cmd(struct server_conn *conn)
 
 static void state_config_out(struct server_conn *conn)
 {
+	static struct config_res config;
+	config.version = htole64(CONFIG_VERSION);
+	config.mem_limit = htole64(CONFIG_MEM_LIMIT);
+	config.thread_nr = htole32(CONFIG_THREAD_NR);
+	config.tcp_timeout = htole32(CONFIG_TCP_TIMEOUT);
+	config.max_conn = htole32(CONFIG_MAX_CONN);
+	config.raft = false;
+	config.joined_cluster = false;
+	config.admin = false;
+	config.warmed_up = false;
+
 	if (conn_full_write(conn, (unsigned char *)&config))
 		change_to_in_cmd(conn);
 }
@@ -138,7 +134,7 @@ static void state_config_out(struct server_conn *conn)
 static void change_to_config_out(struct server_conn *conn)
 {
 	conn->state = SERVER_CONN_STATE_CONFIG_OUT;
-	conn->unio = sizeof(config);
+	conn->unio = sizeof(struct config_res);
 	state_config_out(conn);
 }
 
@@ -261,30 +257,28 @@ static bool _accept(int sockfd, int epfd)
 	}
 }
 
-#define MAX_EVENTS 64
-static struct epoll_event events[MAX_EVENTS] __attribute__((aligned(CACHE_LINE_SIZE)));
+#define MAX_EPOLL_EVENTS 64
 
 void must_service_run(uint16_t port)
 {
-	config_init();
-
 	int epfd = epoll_create1(0);
 	must(epfd != -1);
 
 	int fd = listen_port(port, epfd, 0);
 	must(fd != -1);
 
-	must(threads_run());
+	threads_must_run();
 
 	while (true) {
+		struct epoll_event events[MAX_EPOLL_EVENTS];
 		int n;
 		if (fd == -1) {
 			sleep(3);
 			fd = listen_port(port, epfd, 0);
 			/* in case listen failed, don't wait epoll */
-			n = epoll_wait(epfd, events, MAX_EVENTS, 0);
+			n = epoll_wait(epfd, events, MAX_EPOLL_EVENTS, 0);
 		} else {
-			n = epoll_wait(epfd, events, MAX_EVENTS, -1);
+			n = epoll_wait(epfd, events, MAX_EPOLL_EVENTS, -1);
 		}
 
 		for (int i = 0; i < n; i++) {

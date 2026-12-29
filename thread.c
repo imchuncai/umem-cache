@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2024-2026, Shu De Zheng <imchuncai@gmail.com>. All Rights Reserved.
 
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <pthread.h>
@@ -8,83 +9,18 @@
 #include <string.h>
 #include <errno.h>
 #include <time.h>
-#include <assert.h>
 #include "thread.h"
-#include "rwonce.h"
 #include "epoll.h"
 #include "debug.h"
 
-static struct thread threads[CONFIG_THREAD_NR];
+static void *global_memory;
+static uint32_t global_memory_page_size;
 static int thread_epfd[CONFIG_THREAD_NR];
 
-#define SIZE_TO_IDX_IDX(size)	(((size) + 7 - KV_CACHE_OBJ_SIZE_MIN) >> 3)
-#define KV_CACHE_IDX_LEN	(SIZE_TO_IDX_IDX(KV_CACHE_OBJ_SIZE_MAX) + 1)
-static const unsigned char kv_cache_idx[KV_CACHE_IDX_LEN] = {
-	 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16, 17,
-	18, 19, 20, 21, 22, 23, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30,
-	30, 30, 31, 31, 31, 32, 32, 33, 33, 34, 34, 35, 35, 35, 36, 36, 37, 37,
-	37, 38, 38, 38, 38, 39, 39, 39, 39, 40, 40, 40, 40, 41, 41, 41, 41, 41,
-	42, 42, 42, 42, 42, 43, 43, 43, 44, 44, 44, 44, 45, 45, 45, 45, 46, 46,
-	46, 46, 47, 47, 47, 47, 48, 48, 48, 48, 48, 49, 49, 49, 49, 49, 50, 50,
-	50, 50, 50, 50, 51, 51, 51, 51, 51, 51, 51, 52, 52, 52, 52, 52, 52, 52,
-	52, 53, 53, 53, 53, 53, 53, 53, 53, 54, 54, 54, 54, 54, 55, 55, 55, 55,
-	55, 56, 56, 56, 56, 56, 57, 57, 57, 57, 57, 57, 58, 58, 58, 58, 58, 58,
-	59, 59, 59, 59, 59, 59, 59, 60, 60, 60, 60, 60, 60, 60, 60, 61, 61, 61,
-	61, 61, 61, 61, 61, 62, 62, 62, 62, 62, 62, 62, 62, 62, 63, 63, 63, 63,
-	63, 63, 63, 63, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 65, 65,
-	65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 66, 66, 66, 66, 66, 66, 66, 66,
-	66, 66, 66, 66, 66, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
-	67, 67, 67, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68,
-	68, 68, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69,
-	69, 69, 69, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70,
-	70, 70, 70, 70, 70, 70, 70, 70, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71,
-	71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 71, 72, 72,
-	72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72,
-	72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 72, 73, 73, 73, 73, 73, 73, 73,
-	73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73,
-	73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 73, 74, 74, 74, 74, 74, 74,
-	74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74,
-	74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74, 74,
-	74, 74, 74, 74
-};
-
-#ifdef DEBUG
-static void kv_cache_idx_generate_print()
+static uint64_t thread_memory_size()
 {
-	struct kv_cache cache;
-	kv_cache_init(&cache, KV_CACHE_OBJ_SIZE_MIN);
-	int i = 0;
-	printf("{\n\t 0");
-	for (unsigned int size = KV_CACHE_OBJ_SIZE_MIN + 8;
-				size <= KV_CACHE_OBJ_SIZE_MAX; size += 8) {
-		if (cache.obj_size < size) {
-			struct kv_cache temp;
-			kv_cache_init(&temp, size);
-			i++;
-			cache = temp;
-		}
-
-		if (SIZE_TO_IDX_IDX(size) % 18 == 0)
-			printf(",\n\t%2d", i);
-		else
-			printf(", %2d", i);
-	}
-	printf("\n}\n\n");
-}
-#endif
-
-static void kv_cache_list_init(struct kv_cache kv_cache_list[KV_CACHE_LEN])
-{
-	assert(KV_CACHE_LEN == kv_cache_idx[KV_CACHE_IDX_LEN - 1] + 1);
-
-	kv_cache_init(&kv_cache_list[0], KV_CACHE_OBJ_SIZE_MIN);
-	for (unsigned int i = 1; i < KV_CACHE_IDX_LEN; i++) {
-		if (kv_cache_idx[i] != kv_cache_idx[i - 1]) {
-			uint16_t size = KV_CACHE_OBJ_SIZE_MIN + 8 * i;
-			kv_cache_init(&kv_cache_list[kv_cache_idx[i]], size);
-		}
-	}
-	assert(kv_cache_list[KV_CACHE_LEN - 1].obj_size == KV_CACHE_OBJ_SIZE_MAX);
+	uint64_t size = ALIGN_DOWN(THREAD_MAX_MEM, SLAB_SIZE_MAX);
+	return ALIGN_DOWN(size, global_memory_page_size);
 }
 
 /**
@@ -106,224 +42,10 @@ static struct conn *conn_malloc(struct thread *t, int fd)
 /**
  * thread_range - Check if @ptr is inside a thread
  */
-static bool thread_range(void *ptr)
+static bool thread_range(struct thread *t, void *ptr)
 {
 	// Note: must convert to (uintptr_t), or the behavior is undefined.
-	return (uintptr_t)ptr >= (uintptr_t)threads &&
-	       (uintptr_t)ptr < (uintptr_t)(threads + CONFIG_THREAD_NR);
-}
-
-/**
- * kv_cache_get - Get the kv_cache that manages memory for objects of
- * size @size bytes
- */
-static struct kv_cache *kv_cache_get(struct thread *t, uint64_t size)
-{
-	struct kv_cache *cache;
-	cache = &t->kv_cache_list[kv_cache_idx[SIZE_TO_IDX_IDX(size)]];
-	assert(cache->obj_size >= size);
-	assert(cache == t->kv_cache_list || (cache - 1)->obj_size < size);
-	return cache;
-}
-
-static void kv_enable(struct thread *t, struct conn *conn)
-{
-	struct kv *kv = conn->kv;
-	kv->hash_node = conn->hash_node;
-	hlist_node_fix(&kv->hash_node);
-
-	if (hash_ghost(&t->hash_table, KV_KEY(kv))) {
-		kv->on_s_lru = 0;
-		list_lru_add(&t->m_lru_head, &kv->lru);
-	} else {
-		kv->on_s_lru = 1;
-		list_lru_add(&t->s_lru_head, &kv->lru);
-		t->s_lru_size++;
-	}
-}
-
-/**
- * Note: we don't need to call clock on the kv if it is still borrowed after
- * disabled, because the conns that borrows this kv is busy on io writing,
- * TCP_USER_TIMEOUT will takes care of that for us.
- */
-static void kv_disable(struct thread *t, struct kv *kv)
-{
-	list_lru_del(&kv->lru);
-	t->s_lru_size -= kv->on_s_lru;
-	hash_del(&t->hash_table, KV_KEY(kv));
-
-	assert(kv->enabled);
-	kv->enabled = false;
-}
-
-/**
- * kv_free - Deallocates the space related to @kv
- * 
- * Note: caller should make sure @kv is disabled and has no borrower
- */
-static void kv_free(struct thread *t, struct kv *kv)
-{
-	assert(kv_no_borrower(kv) && !kv->enabled);
-
-	uint64_t size = KV_SIZE(kv);
-	if (size <= KV_CACHE_OBJ_SIZE_MAX) {
-		struct kv_cache *cache = kv_cache_get(t, size);
-		kv_cache_free(cache, kv->soo, &t->memory);
-	} else if (kv_is_concat(kv)) {
-		struct kv_cache *cache = kv_cache_get(t, (size & PAGE_MASK) + 8);
-		kv_cache_free(cache, kv->soo, &t->memory);
-		memory_free(&t->memory, kv, size >> PAGE_SHIFT);
-	} else {
-		memory_free(&t->memory, kv, (size + PAGE_MASK) >> PAGE_SHIFT);
-	}
-}
-
-#ifdef CONFIG_RAFT
-static bool warmed_up = false;
-
-bool server_warmed_up()
-{
-	return READ_ONCE(warmed_up);
-}
-#endif
-
-/**
- * reclaim_lru - Reclaim one kv from lru
- */
-static bool reclaim_lru(struct thread *t)
-{
-#ifdef CONFIG_RAFT
-	if (!READ_ONCE(warmed_up))
-		WRITE_ONCE(warmed_up, true);
-#endif
-
-	struct list_head *lru_head;
-	if (t->s_lru_size * 10 > t->hash_table.n)
-		lru_head = &t->s_lru_head;
-	else if (!list_empty(&t->m_lru_head))
-		lru_head = &t->m_lru_head;
-	else
-		return false;
-
-	struct kv *kv = container_of(list_lru_peek(lru_head), struct kv, lru);
-	kv_disable(t, kv);
-	/**
-	 * Note: why the coldest kv have a borrower?
-	 * 
-	 * There are two scenarios:
-	 * 1. A borrower is slow or unexpectedly disconnects, SO_KEEPALIVE will
-	 * deal with it.
-	 * 2. Every kv in the lru list is busy, which means the given memory is
-	 * too small, we just keep reclaim.
-	 */
-	if (kv_no_borrower(kv))
-		kv_free(t, kv);
-
-	return true;
-}
-
-/**
- * reserve_page - Try to reserve memory for allocating @page pages of space
- */
-static void reserve_page(struct thread *t, uint64_t page)
-{
-	while (t->memory.free_pages < page && reclaim_lru(t)) {}
-}
-
-/**
- * reserve_page_aggressive - Try to reserve memory for allocating @page pages
- * of space, and current free space is ignored
- */
-static void reserve_page_aggressive(struct thread *t, uint64_t page)
-{
-	reserve_page(t, t->memory.free_pages + page);
-}
-
-static void *memory_malloc_advance(struct thread *t, uint64_t page)
-{
-	reserve_page(t, page);
-	void *ptr = memory_malloc(&t->memory, page);
-	if (ptr)
-		return ptr;
-
-	reserve_page_aggressive(t, page);
-	return memory_malloc(&t->memory, page);
-}
-
-/**
- * reserve_kv_cache - Try to reserve memory for allocating from @cache
- */
-static void reserve_kv_cache(struct thread *t, struct kv_cache *cache)
-{
-	while (cache->free_objects == 0 &&
-		t->memory.free_pages < cache->slab_page && reclaim_lru(t)) {}
-}
-
-/**
- * reserve_kv_cache_aggressive - Try to reserve memory for allocating
- * from @cache, and current free space is ignored
- */
-static void reserve_kv_cache_aggressive(struct thread *t, struct kv_cache *cache)
-{
-	uint64_t page = t->memory.free_pages + cache->slab_page;
-	while (cache->free_objects == 0 &&
-		t->memory.free_pages < page && reclaim_lru(t)) {}
-}
-
-static struct kv *kv_cache_malloc_kv_advance(
-			struct thread *t, struct kv_cache *cache)
-{
-	reserve_kv_cache(t, cache);
-	struct kv *kv = kv_cache_malloc_kv(cache, &t->memory);
-	if (kv)
-		return kv;
-
-	reserve_kv_cache_aggressive(t, cache);
-	return kv_cache_malloc_kv(cache, &t->memory);
-}
-
-static bool kv_cache_malloc_concat_val_advance(
-		struct thread *t, struct kv_cache *cache, struct kv *kv)
-{
-	reserve_kv_cache(t, cache);
-	if (kv_cache_malloc_concat_val(cache, &t->memory, &kv->soo))
-		return true;
-
-	reserve_kv_cache_aggressive(t, cache);
-	return kv_cache_malloc_concat_val(cache, &t->memory, &kv->soo);
-}
-
-static void *kv_malloc(struct thread *t, unsigned char *key, uint64_t val_size)
-{
-	uint64_t size = sizeof(struct kv) + KEY_SIZE(key) + val_size;
-	struct kv *kv;
-	if (size <= KV_CACHE_OBJ_SIZE_MAX) {
-		struct kv_cache *cache = kv_cache_get(t, size);
-		return kv_cache_malloc_kv_advance(t, cache);
-	}
-
-	unsigned int overflow = size & PAGE_MASK;
-	if (overflow == 0 || overflow + 8 > KV_CACHE_OBJ_SIZE_MAX) {
-		uint64_t page = (size + PAGE_MASK) >> PAGE_SHIFT;
-		kv = memory_malloc_advance(t, page);
-		if (kv) {
-			/* fake a soo for kv_is_concat() */
-			kv->soo = SOO_MAKE(kv, 0);
-		}
-		return kv;
-	}
-
-	uint64_t page = size >> PAGE_SHIFT;
-	kv = memory_malloc_advance(t, page);
-	if (kv) {
-		struct kv_cache *cache = kv_cache_get(t, overflow + 8);
-		if (!kv_cache_malloc_concat_val_advance(t, cache, kv)) {
-			memory_free(&t->memory, kv, page);
-			return NULL;
-		}
-	}
-	return kv;
+	return (uintptr_t)ptr < (uintptr_t)(t->__conns + THREAD_MAX_CONN);
 }
 
 static void conn_borrow_kv(struct conn *conn, struct kv *kv)
@@ -332,25 +54,17 @@ static void conn_borrow_kv(struct conn *conn, struct kv *kv)
 	conn->kv = kv;
 }
 
-static void touch_kv(struct thread *t, struct kv *kv)
-{
-	list_lru_del(&kv->lru);
-	list_lru_add(&t->m_lru_head, &kv->lru);
-	t->s_lru_size -= kv->on_s_lru;
-	kv->on_s_lru = 0;
-}
-
 static void conn_return_kv(struct thread *t, struct conn *conn)
 {
 	hlist_del(&conn->kv_borrower);
 	struct kv *kv = conn->kv;
 	if (!kv->enabled && kv_no_borrower(kv))
-		kv_free(t, kv);
+		kv_free(&t->memory, kv);
 }
 
 static void conn_lock_key(struct thread *t, struct conn *conn)
 {
-	hash_add(&t->hash_table, conn->key, &t->memory);
+	hash_add(&t->memory, conn->key);
 	list_head_init(&conn->interest);
 }
 
@@ -550,7 +264,7 @@ static void state_get_out_hit(struct thread *t, struct conn *conn)
 	debug_printf("CONN_STATE_GET_OUT_HIT: %lu\n", (uint64_t)conn->kv->val_size);
 
 	uint64_t written = GET_RES_SIZE + conn->kv->val_size - conn->unio;
-	struct iovec iov[3];
+	struct iovec iov[1 + PAGE_CACHE_SIZE];
 	uint64_t iovlen;
 	if (written < GET_RES_SIZE) {
 		iov[0].iov_base = conn->buffer + written;
@@ -610,11 +324,11 @@ static void change_to_get_out_miss(struct thread *t, struct conn *conn)
 
 static void cmd_get(struct thread *t, struct conn *conn)
 {
-	struct hlist_node *node = hash_get(&t->hash_table, conn->key, &t->memory);
+	struct hlist_node *node = hash_get(&t->memory, conn->key);
 	if (node == NULL) {
 		conn_lock_key(t, conn);
 		change_to_get_out_miss(t, conn);
-	} else if (thread_range(node)) {
+	} else if (thread_range(t, node)) {
 		struct conn *lock_conn = container_of(node, struct conn, hash_node);
 		conn->state = CONN_STATE_GET_BLOCKED;
 		list_add(&lock_conn->interest, &conn->interest);
@@ -622,7 +336,7 @@ static void cmd_get(struct thread *t, struct conn *conn)
 	} else {
 		struct kv *kv = container_of(node, struct kv, hash_node);
 		conn_borrow_kv(conn, kv);
-		touch_kv(t, kv);
+		kv_touch(&t->memory, kv);
 		change_to_get_out_hit(t, conn);
 	}
 }
@@ -631,16 +345,14 @@ static void cmd_del(struct thread *t, struct conn *conn)
 {
 	stats_del(&t->stats);
 
-	struct hlist_node *node = hash_get(&t->hash_table, conn->key, &t->memory);
+	struct hlist_node *node = hash_get(&t->memory, conn->key);
 	if (node == NULL) {
-	} else if (thread_range(node)) {
+	} else if (thread_range(t, node)) {
 		struct conn *lock_conn = container_of(node, struct conn, hash_node);
 		change_to_free(t, lock_conn);
 	} else {
 		struct kv *kv = container_of(node, struct kv, hash_node);
-		kv_disable(t, kv);
-		if (kv_no_borrower(kv))
-			kv_free(t, kv);
+		kv_disable(&t->memory, kv);
 	}
 	change_to_out_success(t, conn);
 }
@@ -722,7 +434,7 @@ static void conn_unlock_key_for_failure(struct thread *t, struct conn *conn)
 {
 	cancel_clock(conn);
 	if (list_empty(&conn->interest)) {
-		hash_del(&t->hash_table, conn->key);
+		hash_del(&t->memory, conn->key);
 		return;
 	}
 
@@ -765,7 +477,7 @@ static void change_to_free(struct thread *t, struct conn *conn)
 static void conn_unlock_key_for_success(struct thread *t, struct conn *conn)
 {
 	cancel_clock(conn);
-	kv_enable(t, conn);
+	kv_enable(&t->memory, conn);
 	conn_return_kv(t, conn);
 
 	struct conn *curr;
@@ -774,13 +486,6 @@ static void conn_unlock_key_for_success(struct thread *t, struct conn *conn)
 		// Note: skip touch kv is ok
 		change_to_get_out_hit(t, curr);
 	}
-
-	uint64_t page = hash_resize_page(&t->hash_table);
-	if (page > 0) {
-		void *new = memory_malloc_advance(t, page);
-		if (new)
-			hash_resize(&t->hash_table, page, new);
-	}
 }
 
 static void state_set_in_value(struct thread *t, struct conn *conn)
@@ -788,7 +493,7 @@ static void state_set_in_value(struct thread *t, struct conn *conn)
 	debug_printf("CONN_STATE_SET_IN_VALUE:\n");
 
 	uint64_t readed = conn->kv->val_size + CMD_SIZE_MAX - conn->unio;
-	struct iovec iov[2 + 2];
+	struct iovec iov[PAGE_CACHE_SIZE + 2];
 	int n = kv_val_to_iovec(conn->kv, readed, iov);
 
 	unsigned char cmd;
@@ -824,17 +529,16 @@ static void state_set_in_value_size(struct thread *t, struct conn *conn)
 		return;
 
 	uint64_t val_size = le64toh(conn->size);
-	struct kv *kv = kv_malloc(t, conn->key, val_size);
+	struct kv *kv = kv_malloc(&t->memory, conn->key, val_size);
 	if (kv == NULL) {
 		change_to_free(t, conn);
 		return;
 	}
 
-	kv_init(kv, conn->key, val_size);
 	conn_borrow_kv(conn, kv);
 
 	uint64_t buffer_n = SET_EXTRA_BUFFER - conn->unio;
-	uint64_t n = kv_copy_val(kv, buffer, buffer_n);
+	uint64_t n = kv_val_copy(kv, buffer, buffer_n);
 	if (n < val_size) {
 		assert(n == buffer_n);
 		conn->state = CONN_STATE_SET_IN_VALUE;
@@ -851,11 +555,10 @@ static void state_set_in_value_size(struct thread *t, struct conn *conn)
 	conn->state = CONN_STATE_IN_CMD;
 	conn->unio = CMD_SIZE_MAX - (buffer_n - n);
 	memcpy(conn->key - 1, buffer + n, buffer_n - n);
-	if (cmd_full_readed(conn)) {
+	if (cmd_full_readed(conn))
 		cmd_run(t, conn);
-	} else if (buffer_n == SET_EXTRA_BUFFER) {
+	else if (buffer_n == SET_EXTRA_BUFFER)
 		state_in_cmd(t, conn);
-	}
 }
 
 static void process_conn(struct thread *t, struct conn *conn)
@@ -925,18 +628,13 @@ static void clock_service(struct thread *t, int timerfd)
 	}
 }
 
-#define MAX_EVENTS ((sizeof(struct thread) - offsetof(struct thread, events)) / \
-			sizeof(struct epoll_event))
-
-static_assert(MAX_EVENTS >= THREAD_MAX_CONN);
-
 /**
  * grab_epoll_events - Grab events from epoll
  */
 static void grab_epoll_events(struct thread *t, int epfd)
 {
 	struct epoll_event *events = t->events;
-	int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
+	int n = epoll_wait(epfd, events, THREAD_EVENTS_SIZE, -1);
 	for (int i = 0; i < n; i++) {
 		static_assert(__alignof__(struct conn) % 8 == 0);
 
@@ -967,85 +665,105 @@ static void grab_epoll_events(struct thread *t, int epfd)
 	hlist_head_init(&t->conn_free_list);
 }
 
-static void *loop_forever(void *ptr)
-{
-	struct thread *t = ptr;
-	int epfd = thread_epfd[t - threads];
-	while (true) {
-		debug_printf("--------------loop: %d--------------\n", epfd);
-		grab_epoll_events(t, epfd);
-	}
-	__builtin_unreachable();
-}
-
-static bool thread_create_clock_service(int epfd)
+static void must_create_clock_service(int epfd)
 {
 	int timerfd = timerfd_create(CLOCK_BOOTTIME, 0);
-	if (timerfd == -1)
-		return false;
+	must(timerfd >= 0);
 
 	struct itimerspec timer;
 	timer.it_value.tv_sec = CONFIG_TCP_TIMEOUT / 1000;
 	timer.it_value.tv_nsec = (CONFIG_TCP_TIMEOUT % 1000) * 1000000;
 	timer.it_interval = timer.it_value;
-	if (timerfd_settime(timerfd, 0, &timer, NULL) == -1) {
-		close(timerfd);
-		return false;
-	}
-
-	if (epoll_add_in(epfd, timerfd, ((uint64_t)timerfd << 32) | 2))
-		return true;
-
-	close(timerfd);
-	return false;
+	must(timerfd_settime(timerfd, 0, &timer, NULL) == 0);
+	must(epoll_add_in(epfd, timerfd, ((uint64_t)timerfd << 32) | 2));
 }
 
-static bool thread_init(struct thread *t, int epfd)
+static struct thread *must_thread_get(int i)
 {
+	uint64_t size = thread_memory_size();
+	struct thread *t = (void *)((char *)global_memory + i * size);
+	assert(IS_ALIGNED((uint64_t)t, SLAB_SIZE_MAX));
+	for (uint64_t i = 0; i < size; i += global_memory_page_size)
+		*((char *)t + i) = 1;
+
 	stats_init(&t->stats);
-	memory_init(&t->memory, THREAD_MAX_MEM >> PAGE_SHIFT);
 	hlist_head_init(&t->conn_free_list);
-	t->s_lru_size = 0;
-	list_head_init(&t->s_lru_head);
-	list_head_init(&t->m_lru_head);
 	hlist_head_init(&t->clock_probation);
 	hlist_head_init(&t->clock_death);
-	kv_cache_list_init(t->kv_cache_list);
 	fixed_mem_cache_init(&t->conn_cache, t->__conns, sizeof(struct conn),
 							THREAD_MAX_CONN);
 
-	return clock_gettime(CLOCK_BOOTTIME, &t->stats_from) == 0 &&
-		thread_create_clock_service(epfd) &&
-		hash_table_init(&t->hash_table, &t->memory);
+	uint64_t pages = (size - THREAD_SIZE) >> PAGE_SHIFT;
+	must(memory_init(&t->memory, (char *)t + THREAD_SIZE, pages));
+	must(clock_gettime(CLOCK_BOOTTIME, &t->stats_from) == 0);
+	must_create_clock_service(thread_epfd[i]);
+	return t;
 }
 
-static bool thread_epfd_init()
+static void *must_loop(void *ptr)
 {
-	for (uint32_t i = 0; i < CONFIG_THREAD_NR; i++) {
-		thread_epfd[i] = epoll_create1(0);
-		if (thread_epfd[i] == -1)
-			return false;
+	uint32_t i = (uint64_t)ptr;
+	struct thread *t = must_thread_get(i);
+	while (true) {
+		debug_printf("----------loop: %d----------\n", thread_epfd[i]);
+		grab_epoll_events(t, thread_epfd[i]);
 	}
-	return true;
+	__builtin_unreachable();
 }
 
-bool threads_run()
+static bool init_global_memory(uint64_t size, int extra_flags)
+{
+	int prot = PROT_READ | PROT_WRITE;
+	int flags = MAP_ANONYMOUS | MAP_PRIVATE;
+	global_memory = mmap(NULL, size, prot, flags | extra_flags, -1, 0);
+	return global_memory != MAP_FAILED;
+}
+
+static void must_init_global_memory()
+{
+	global_memory_page_size = sysconf(_SC_PAGESIZE);
+	uint64_t thread_size = thread_memory_size();
+	must(thread_size > THREAD_SIZE);
+
+	/* Note: make sure huge page is slab size aligned */
+	static_assert(SLAB_SIZE_MAX <= (2 << 20));
+
+	uint64_t size = thread_size * CONFIG_THREAD_NR;
+	if (IS_ALIGNED(thread_size, 1 << 30) &&
+	    init_global_memory(size, MAP_HUGETLB | MAP_HUGE_1GB)) {
+		global_memory_page_size = 1 << 30;
+		return;
+	}
+
+	if (IS_ALIGNED(thread_size, 2 << 20) &&
+	    init_global_memory(size, MAP_HUGETLB | MAP_HUGE_2MB)) {
+		global_memory_page_size = 2 << 20;
+		return;
+	}
+
+	must(init_global_memory(size + SLAB_SIZE_MAX, 0));
+	global_memory = (void *)ALIGN((uint64_t)global_memory, SLAB_SIZE_MAX);
+	/* Note: no need to munmap() the unused pages, we won't touch these pages */
+}
+
+static void must_init_thread_epfd()
+{
+	for (int i = 0; i < CONFIG_THREAD_NR; i++) {
+		thread_epfd[i] = epoll_create1(0);
+		must(thread_epfd[i] >= 0);
+	}
+}
+
+void threads_must_run()
 {
 #ifdef DEBUG
 	kv_cache_idx_generate_print();
 #endif
+	must_init_global_memory();
+	must_init_thread_epfd();
 
-	if (!thread_epfd_init())
-		return false;
-
-	for (uint32_t i = 0; i < CONFIG_THREAD_NR; i++) {
-		struct thread *t = threads + i;
-		if (!thread_init(t, thread_epfd[i]))
-			return false;
-
+	for (uint64_t i = 0; i < CONFIG_THREAD_NR; i++) {
 		pthread_t tid;
-		if (pthread_create(&tid, NULL, loop_forever, t) != 0)
-			return false;
+		must(pthread_create(&tid, NULL, must_loop, (void *)i) == 0);
 	}
-	return true;
 }

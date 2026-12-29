@@ -7,7 +7,6 @@
 #include <errno.h>
 #include <string.h>
 #include "service.h"
-#include "thread.h"
 #include "epoll.h"
 #include "tls.h"
 #include "cluster.h"
@@ -24,13 +23,9 @@ enum server_state {
 	SERVER_STATE_FOLLOWER,
 } __attribute__((__packed__));
 
-#define __MAX_EPOLL_EVENTS 4096
-
 /**
  * server -
  * @timer_ticks: +1 when received timer event
- * 
- * WARN: @events should be the last member, it is required by MAX_EVENTS
  */
 struct server {
 	uint64_t id;
@@ -64,8 +59,7 @@ struct server {
 	struct hlist_head authority;
 	struct cluster *stale_cluster;
 	struct cluster *cluster;
-	struct epoll_event events[__MAX_EPOLL_EVENTS];
-} __attribute__((aligned(CACHE_LINE_SIZE)));
+};
 
 static void server_borrow_log(struct server *s, struct log *log)
 {
@@ -1134,6 +1128,7 @@ static void change_to_config_out(struct server *s, struct raft_conn *conn)
 	res->raft = true;
 	res->joined_cluster = s->id > 0;
 	res->admin = conn->admin;
+	res->warmed_up = server_warmed_up();
 	raft_conn_set_io(conn, RAFT_CONN_CONFIG_OUT, sizeof(*res));
 	state_config_out(conn);
 }
@@ -1600,18 +1595,15 @@ static void process(struct server *s, struct raft_conn *conn)
 	}
 }
 
-#define MAX_EVENTS ((sizeof(struct server) - offsetof(struct server, events)) / \
-			sizeof(struct epoll_event))
-
-static_assert(MAX_EVENTS >= __MAX_EPOLL_EVENTS);
+#define MAX_EPOLL_EVENTS 4096
 
 static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 {
 	while (true) {
-		struct epoll_event *events = s->events;
+		struct epoll_event events[MAX_EPOLL_EVENTS];
 		int n;
 		if (fd != -1 && admin_fd != -1) {
-			n = epoll_wait(s->epfd, events, MAX_EVENTS, -1);
+			n = epoll_wait(s->epfd, events, MAX_EPOLL_EVENTS, -1);
 		} else {
 			sleep(3);
 			if (fd == -1)
@@ -1621,7 +1613,7 @@ static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 				admin_fd = listen_admin(s->epfd, port);
 
 			/* in case listen failed, don't wait epoll */
-			n = epoll_wait(s->epfd, events, MAX_EVENTS, 0);
+			n = epoll_wait(s->epfd, events, MAX_EPOLL_EVENTS, 0);
 		}
 
 		for (int i = 0; i < n; i++) {
@@ -1687,17 +1679,16 @@ static void loop_forever(struct server *s, int fd, int admin_fd, in_port_t port)
 	}
 }
 
-static struct server __s;
-
 void must_service_run(uint16_t port)
 {
-	must(threads_run());
-	must_server_init(&__s);
+	static struct server s;
+	must_server_init(&s);
+	threads_must_run();
 
-	int fd = listen_user(__s.epfd, port);
+	int fd = listen_user(s.epfd, port);
 	must(fd != -1);
-	int admin_fd = listen_admin(__s.epfd, port);
+	int admin_fd = listen_admin(s.epfd, port);
 	must(admin_fd != -1);
 
-	loop_forever(&__s, fd, admin_fd, port);
+	loop_forever(&s, fd, admin_fd, port);
 }

@@ -7,9 +7,8 @@ Umem-cache
 
 Umem-cache is a user-space key-value cache. Its goal is to be the best in the world.
 
-In benchmark tests with Zipf-based distribution and KV size within 1KB,
-Umem-cache achieved a 10% higher hit rate and 50% higher hit throughput,
-while reducing P90 latency by over 50% and P99.9 latency by over 40%
+In benchmark tests with Zipf-based distribution and KV size within 8KB,
+Umem-cache achieved a 10% higher hit rate and 50% higher hit throughput
 compared to Memcached and Redis.
 
 Multilingual 多语言
@@ -103,7 +102,6 @@ Running Requirements
 
 - 64bit linux
 - linux 3.15 or later (not verified)
-- 4k page size
 - linux 4.17 or later is required for tls (not verified)
 - require ktls enabled for tls
 
@@ -199,9 +197,9 @@ CONFIG
 	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
 	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
 
-	[                        IN                         ]
-	[max_conn] [raft] [joined_cluster] [admin] [reserved]
-	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
+	[                         IN                         ]
+	[max_conn] [raft] [joined_cluster] [admin] [warmed_up]
+	[   4    ] [ 1  ] [      1       ] [  1  ] [    1    ]
 
 =MACHINE=
 ---------

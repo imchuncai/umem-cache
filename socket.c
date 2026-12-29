@@ -39,7 +39,7 @@ int listen_port(uint16_t port, int epfd, uint64_t event_u64)
 	    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt))	 ||
 	    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &t, sizeof(t)) ||
 	    bind(fd, (struct sockaddr *)addr, sizeof(*addr))		 ||
-	    listen(fd, CONFIG_MAX_CONN)					 ||
+	    listen(fd, LISTEN_BACKLOG)					 ||
 	    !epoll_add_in(epfd, fd, event_u64)) {
 		close(fd);
 		return -1;

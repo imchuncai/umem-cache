@@ -18,8 +18,7 @@ static void handle_signal()
 
 static void must_meet_requirements()
 {
-	static_assert(sizeof(void *) == 8);
-	must(sysconf(_SC_PAGESIZE) == (1 << PAGE_SHIFT));
+	static_assert(sizeof(void *) == 8 && _Alignof(void *) == 8);
 }
 
 int main(int argc, char *argv[])

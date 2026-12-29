@@ -6,7 +6,6 @@ CFLAGS = -std=gnu11 -O3 -g -Wall -Wextra -flto=auto -fwhole-program	       \
 	-D_GNU_SOURCE -include stdbool.h
 
 targets  = fixed_mem_cache.c
-targets += hash_table.c
 targets += kv_cache.c
 targets += kv.c
 targets += main.c
@@ -52,11 +51,11 @@ CFLAGS += -DCONFIG_THREAD_NR=$(THREAD_NR)
 endif
 
 ifdef MAX_CONN
-CFLAGS += -DCONFIG_MAX_CONN=$(MAX_CONN)
+CFLAGS += -DCONFIG_MAX_CONN=$(MAX_CONN)ULL
 endif
 
 ifdef MEM_LIMIT
-CFLAGS += -DCONFIG_MEM_LIMIT=$(MEM_LIMIT)
+CFLAGS += -DCONFIG_MEM_LIMIT=$(MEM_LIMIT)ULL
 endif
 
 ifdef TCP_TIMEOUT

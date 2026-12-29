@@ -7,6 +7,7 @@
 #include <sys/epoll.h>
 #include "kv.h"
 #include "stats.h"
+#include "config.h"
 
 enum cache_cmd {
 	CACHE_CMD_GET_OR_SET,
