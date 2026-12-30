@@ -15,6 +15,7 @@ struct tls_session {
 };
 
 bool tls_global_init(const char *cert_pem, const char *key_pem, const char *ca_pem);
+bool tls_global_reinit();
 bool tls_init_client(struct tls_session *client, int fd, struct in6_addr peer);
 bool tls_init_server(struct tls_session *server, int fd, struct in6_addr peer);
 int  tls_handshake(struct tls_session *session);

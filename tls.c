@@ -6,6 +6,7 @@
 #include <gnutls/x509.h>
 #include "tls.h"
 
+static const char *cert_pem, *key_pem, *ca_pem;
 static gnutls_certificate_credentials_t x509_cred;
 
 #define GNUTLS_CLIENT_FLAG (GNUTLS_NO_DEFAULT_EXTENSIONS |		       \
@@ -50,17 +51,36 @@ bool tls_init_server(struct tls_session *server, int fd, struct in6_addr peer)
 	return true;
 }
 
-bool tls_global_init(const char *cert_pem, const char *key_pem, const char *ca_pem)
+static bool init(gnutls_certificate_credentials_t *cred)
 {
 	return gnutls_check_version("3.5.6") &&
-		0 == gnutls_certificate_allocate_credentials(&x509_cred) &&
+		0 == gnutls_certificate_allocate_credentials(cred) &&
 		0 == gnutls_certificate_set_x509_key_file(
-			x509_cred, cert_pem, key_pem, GNUTLS_X509_FMT_PEM) &&
+			*cred, cert_pem, key_pem, GNUTLS_X509_FMT_PEM) &&
 		0 == gnutls_certificate_set_known_dh_params(
-			x509_cred, GNUTLS_SEC_PARAM_MEDIUM) &&
-		// gnutls_certificate_set_x509_system_trust(x509_cred) > 0
+			*cred, GNUTLS_SEC_PARAM_MEDIUM) &&
+		// gnutls_certificate_set_x509_system_trust(*cred) > 0
 		gnutls_certificate_set_x509_trust_file(
-			x509_cred, ca_pem, GNUTLS_X509_FMT_PEM) > 0;
+			*cred, ca_pem, GNUTLS_X509_FMT_PEM) > 0;
+}
+
+bool tls_global_init(const char *_cert_pem, const char *_key_pem, const char *_ca_pem)
+{
+	cert_pem = _cert_pem;
+	key_pem = _key_pem;
+	ca_pem = _ca_pem;
+	return init(&x509_cred);
+}
+
+bool tls_global_reinit()
+{
+	gnutls_certificate_credentials_t cred;
+	if (init(&cred)) {
+		gnutls_certificate_free_credentials(x509_cred);
+		x509_cred = cred;
+		return true;
+	}
+	return false;
 }
 
 int tls_handshake(struct tls_session *session)

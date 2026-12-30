@@ -264,14 +264,13 @@ bool raft_conn_full_write_msg(
 }
 
 /**
- * raft_conn_write_byte_zero - Write byte 0 to @conn
+ * raft_conn_write_byte - Write @b to @conn
  * 
- * @return: true on byte 0 is written, false on nothing is written
+ * @return: true on @b is written, false on nothing is written
  */
-bool raft_conn_write_byte_zero(struct raft_conn *conn, bool in)
+bool raft_conn_write_byte(struct raft_conn *conn, bool in, unsigned char b)
 {
-	static const unsigned char zero[1] = { 0 };
-	ssize_t n = send(conn->fd, &zero, 1, MSG_NOSIGNAL);
+	ssize_t n = send(conn->fd, &b, 1, MSG_NOSIGNAL);
 	if (n > 0)
 		return true;
 

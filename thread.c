@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
-#include <time.h>
+#include "time.h"
 #include "thread.h"
 #include "epoll.h"
 #include "debug.h"
@@ -371,16 +371,9 @@ static void cmd_stats(struct thread *t, struct conn *conn)
 	conn->state = CONN_STATE_OUT_STATS;
 	conn->unio = sizeof(struct stats_res);
 
-
-	struct timespec ts;
-	int ret __attribute__((unused)) = clock_gettime(CLOCK_BOOTTIME, &ts);
-	assert(ret == 0);
-	uint64_t nanoseconds = (uint64_t)ts.tv_nsec - (uint64_t)t->stats_from.tv_nsec +
-		((uint64_t)ts.tv_sec - (uint64_t)t->stats_from.tv_sec) * 1000000000ULL;
-
 	struct stats *s = &t->stats;
 	struct stats_res *res = &conn->stats_res;
-	res->nanoseconds = htole64(nanoseconds);
+	res->nanoseconds = htole64(boottime_nanoseconds());
 	res->stats.connects = htole64(s->connects);
 	res->stats.disconnects = htole64(s->disconnects);
 	res->stats.hits = htole64(s->hits);
@@ -695,7 +688,6 @@ static struct thread *must_thread_get(int i)
 
 	uint64_t pages = (size - THREAD_SIZE) >> PAGE_SHIFT;
 	must(memory_init(&t->memory, (char *)t + THREAD_SIZE, pages));
-	must(clock_gettime(CLOCK_BOOTTIME, &t->stats_from) == 0);
 	must_create_clock_service(thread_epfd[i]);
 	return t;
 }

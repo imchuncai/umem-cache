@@ -12,9 +12,7 @@ struct thread {
 	struct conn __conns[THREAD_MAX_CONN];
 	struct fixed_mem_cache conn_cache;
 
-	struct timespec stats_from;
 	struct stats stats;
-
 	struct memory memory;
 	struct hlist_head conn_free_list;
 	struct hlist_head clock_probation;

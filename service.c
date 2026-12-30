@@ -13,9 +13,10 @@ enum server_conn_state {
 	SERVER_CONN_STATE_IN_CMD		= (0 << 3) + EPOLLIN,
 	SERVER_CONN_STATE_CONFIG_OUT		= (1 << 3) + EPOLLOUT,
 #ifdef CONFIG_KERNEL_TLS
-	SERVER_CONN_STATE_TLS_DIVIDER		= (2 << 3) + 0,
-	SERVER_CONN_STATE_TLS_HANDSHAKE_IN	= (3 << 3) + EPOLLIN,
-	SERVER_CONN_STATE_TLS_HANDSHAKE_OUT	= (4 << 3) + EPOLLOUT,
+	SERVER_CONN_STATE_TLS_REINIT_OUT	= (2 << 3) + EPOLLOUT,
+	SERVER_CONN_STATE_TLS_DIVIDER		= (3 << 3) + 0,
+	SERVER_CONN_STATE_TLS_HANDSHAKE_IN	= (4 << 3) + EPOLLIN,
+	SERVER_CONN_STATE_TLS_HANDSHAKE_OUT	= (5 << 3) + EPOLLOUT,
 #endif
 } __attribute__((__packed__));
 
@@ -28,6 +29,7 @@ struct server_conn {
 	uint8_t unio;
 	union {
 		struct connect_req connect_req;
+		struct tls_reinit_res tls_reinit_res;
 		unsigned char buffer[SERVER_CONN_BUFFER_SIZE];
 	#ifdef CONFIG_KERNEL_TLS
 		struct tls_session session;
@@ -138,6 +140,39 @@ static void change_to_config_out(struct server_conn *conn)
 	state_config_out(conn);
 }
 
+#ifdef CONFIG_KERNEL_TLS
+/**
+ * conn_write_byte - Write @b to @conn
+ * 
+ * @return: true on @b is written, false on nothing is written
+ */
+static bool conn_write_byte(struct server_conn *conn, unsigned char b)
+{
+	ssize_t n = send(conn->fd, &b, 1, MSG_NOSIGNAL);
+	if (n > 0)
+		return true;
+
+	assert(n == -1);
+	if (errno != EWOULDBLOCK)
+		server_conn_free(conn);
+
+	return false;
+}
+
+static void state_tls_reinit_out(struct server_conn *conn)
+{
+	if (conn_write_byte(conn, conn->tls_reinit_res.error))
+		change_to_in_cmd(conn);
+}
+
+static void change_to_tls_reinit_out(struct server_conn *conn)
+{
+	conn->state = SERVER_CONN_STATE_TLS_REINIT_OUT;
+	conn->tls_reinit_res.error = !tls_global_reinit();
+	state_tls_reinit_out(conn);
+}
+#endif
+
 static void state_in_cmd(struct server_conn *conn, int epfd)
 {
 	assert(conn->unio > 0);
@@ -166,6 +201,12 @@ static void state_in_cmd(struct server_conn *conn, int epfd)
 		assert(readed == 1);
 		change_to_config_out(conn);
 		break;
+#ifdef CONFIG_KERNEL_TLS
+	case RAFT_CMD_TLS_REINIT:
+		assert(readed == 1);
+		change_to_tls_reinit_out(conn);
+		break;
+#endif
 	default:
 		assert(0 == 1);
 		server_conn_free(conn);
@@ -226,6 +267,9 @@ static void process_conn(struct server_conn *conn, int epfd)
 		state_config_out(conn);
 		break;
 #ifdef CONFIG_KERNEL_TLS
+	case SERVER_CONN_STATE_TLS_REINIT_OUT:
+		state_tls_reinit_out(conn);
+		break;
 	case SERVER_CONN_STATE_TLS_HANDSHAKE_IN:
 	case SERVER_CONN_STATE_TLS_HANDSHAKE_OUT:
 		state_tls_handshake(conn, epfd);

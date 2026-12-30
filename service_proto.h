@@ -9,6 +9,7 @@
 enum service_cmd {
 	RAFT_CMD_CONNECT,
 	RAFT_CMD_CONFIG,
+	RAFT_CMD_TLS_REINIT,
 	RAFT_CMD_LEADER,
 	RAFT_CMD_CLUSTER,
 	RAFT_CMD_AUTHORITY,
@@ -100,6 +101,10 @@ struct config_res {
 	bool admin;
 	bool warmed_up;
 } __attribute__((aligned(8)));
+
+struct tls_reinit_res {
+	bool error;
+};
 
 struct authority_approval {
 	uint64_t version;

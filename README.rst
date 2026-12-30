@@ -161,14 +161,24 @@ CONFIG
 ::
 
 	[  OUT  ] [                     IN                      ]
-	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[command] [version] [mem-limit] [thread-nr] [tcp-timeout]
 	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
 
 	[                        IN                         ]
-	[max_conn] [raft] [joined_cluster] [admin] [reserved]
+	[max-conn] [raft] [joined-cluster] [admin] [reserved]
 	[   4    ] [ 1  ] [      1       ] [  1  ] [   1    ]
 
 	NOTE: [command] is 1
+
+TLS_REINIT
+----------
+::
+
+	[  OUT  ] [ IN  ]
+	[command] [error]
+	[   1   ] [  1  ]
+
+	NOTE: [command] is 2
 
 Client Protocol (Build With Raft)
 =================================
@@ -194,12 +204,22 @@ CONFIG
 ::
 
 	[  OUT  ] [                     IN                      ]
-	[command] [version] [mem_limit] [thread_nr] [tcp_timeout]
+	[command] [version] [mem-limit] [thread-nr] [tcp-timeout]
 	[   1   ] [   8   ] [    8    ] [    4    ] [     4     ]
 
 	[                         IN                         ]
-	[max_conn] [raft] [joined_cluster] [admin] [warmed_up]
+	[max-conn] [raft] [joined-cluster] [admin] [warmed-up]
 	[   4    ] [ 1  ] [      1       ] [  1  ] [    1    ]
+
+TLS_REINIT
+----------
+::
+
+	[  OUT  ] [ IN  ]
+	[command] [error]
+	[   1   ] [  1  ]
+
+	NOTE: [error] is always 0
 
 =MACHINE=
 ---------
@@ -237,7 +257,7 @@ APPEND-LOG (INTERNAL)
 	[    8    ] [   8    ] [   8   ] [         8          ] [       8       ]
 
 	[                        OUT                         ] [           IN            ]
-	[new-machine-nr] [distinct_machines_n] [   machines  ] [term] [applied] [reserved]
+	[new-machine-nr] [distinct-machine-nr] [   machines  ] [term] [applied] [reserved]
 	[      4       ] [         4         ] [=MACHINE= * n] [ 8  ] [   1   ] [   7    ]
 
 HEARTBEAT / LOG-APPLIED-CHECK (INTERNAL)

@@ -902,7 +902,7 @@ static void state_change_cluster_out(struct raft_conn *conn)
 {
 	debug_printf("RAFT_CONN_STATE_CHANGE_CLUSTER_OUT:\n");
 
-	if (raft_conn_write_byte_zero(conn, true))
+	if (raft_conn_write_byte(conn, true, 0))
 		change_to_in_cmd(conn);
 }
 
@@ -1113,6 +1113,8 @@ static void state_connect_in(struct server *s, struct raft_conn *conn)
 
 static void state_config_out(struct raft_conn *conn)
 {
+	debug_printf("RAFT_CONN_STATE_CONFIG_OUT:\n");
+
 	if (raft_conn_full_write_buffer(conn, true, sizeof(struct config_res)))
 		change_to_in_cmd(conn);
 }
@@ -1129,9 +1131,26 @@ static void change_to_config_out(struct server *s, struct raft_conn *conn)
 	res->joined_cluster = s->id > 0;
 	res->admin = conn->admin;
 	res->warmed_up = server_warmed_up();
-	raft_conn_set_io(conn, RAFT_CONN_CONFIG_OUT, sizeof(*res));
+	raft_conn_set_io(conn, RAFT_CONN_STATE_CONFIG_OUT, sizeof(*res));
 	state_config_out(conn);
 }
+
+#ifdef CONFIG_KERNEL_TLS
+static void state_tls_reinit_out(struct raft_conn *conn)
+{
+	debug_printf("RAFT_CONN_STATE_TLS_REINIT_OUT:\n");
+
+	if (raft_conn_write_byte(conn, true, conn->tls_reinit_res.error))
+		change_to_in_cmd(conn);
+}
+
+static void change_to_tls_reinit_out(struct raft_conn *conn)
+{
+	conn->tls_reinit_res.error = !tls_global_reinit();
+	conn->state = RAFT_CONN_STATE_TLS_REINIT_OUT;
+	state_tls_reinit_out(conn);
+}
+#endif
 
 static void state_in_cmd(struct server *s, struct raft_conn *conn)
 {
@@ -1159,6 +1178,13 @@ static void state_in_cmd(struct server *s, struct raft_conn *conn)
 		assert(readed == 1);
 		change_to_config_out(s, conn);
 		break;
+#ifdef CONFIG_KERNEL_TLS
+	case RAFT_CMD_TLS_REINIT:
+		debug_printf("RAFT_CMD_TLS_REINIT:\n");
+		assert(readed == 1);
+		change_to_tls_reinit_out(conn);
+		break;
+#endif
 	case RAFT_CMD_LEADER:
 		assert(readed == 1);
 		debug_printf("RAFT_CMD_LEADER:\n");
@@ -1528,11 +1554,14 @@ static void process(struct server *s, struct raft_conn *conn)
 	case RAFT_CONN_STATE_TLS_SERVER_HANDSHAKE_OUT:
 		state_tls_server_handshake(s, conn);
 		break;
+	case RAFT_CONN_STATE_TLS_REINIT_OUT:
+		state_tls_reinit_out(conn);
+		break;
 #endif
 	case RAFT_CONN_STATE_IN_CMD:
 		state_in_cmd(s, conn);
 		break;
-	case RAFT_CONN_CONFIG_OUT:
+	case RAFT_CONN_STATE_CONFIG_OUT:
 		state_config_out(conn);
 		break;
 	case RAFT_CONN_STATE_REQUEST_VOTE_OUT:
